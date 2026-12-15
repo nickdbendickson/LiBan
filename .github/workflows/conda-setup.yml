@@ -2,30 +2,9 @@ name: Conda Forge CI
 
 on:
 
-  pull_request:
-    branches:
-      - main
-      - develop
-      - develop_gpu
-      - develop_cupy
-      - feat/sc26
-
-  # develop is deliberately absent: it only ever receives merges from pull
-  # requests, and the pull_request trigger above already tests the merge
-  # result -- so a push run there is the same commit tested twice, at 15 jobs
-  # a time. The branches below are worked on directly, without a PR, so push
-  # is their only coverage. develop is covered daily by scheduled-build.yml.
-  push:
-    branches:
-      - main
-      - develop_gpu
-      - develop_cupy
-      - jorge/unify_again
-      - feat/sc26
-
-  # Callable so the scheduled watchdog (scheduled-build.yml) reuses this exact
-  # recipe instead of keeping a second copy of the build steps. The Windows
-  # toolchain pin already lives in two workflows; a third copy would drift.
+  # LiBan: upstream 15-job matrix runs by hand only (private repo minutes).
+  # liban-ci.yml is the per-PR check.
+  workflow_dispatch:
   workflow_call:
     inputs:
       ref:
