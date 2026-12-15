@@ -18,11 +18,7 @@
 name: Validation tests
 
 on:
-  schedule:
-    # 22:00 UTC daily: two hours after the nightly build, so the two do not
-    # compete for runners and a shared upstream breakage is reported by the
-    # build first, where it is cheaper to diagnose.
-    - cron: '0 22 * * *'
+  # LiBan: nightly schedule removed (private repo minutes); run by hand.
   workflow_dispatch:
     inputs:
       ref:

@@ -1,0 +1,13 @@
+LiBan
+Copyright 2026 PierreD
+
+LiBan is a modified version of ANUGA (https://github.com/anuga-community/anuga_core),
+forked from ANUGA release 4.2.0.
+
+ANUGA Hydrodynamic Inundation Modelling
+Copyright 2004 - 2015 Australian National University and Geoscience Australia.
+Copyright 2015 - 2026 the ANUGA community contributors.
+Licensed under the Apache License, Version 2.0 (see LICENSE.txt).
+
+Files changed from ANUGA 4.2.0 carry a note saying so. New files added by LiBan
+are also licensed under the Apache License, Version 2.0.
