@@ -2,7 +2,8 @@
 
 ANUGA 4.2 ships two CPU modes, ``legacy`` and ``unified``, plus an OpenMP
 target-offload ``gpu`` mode for NVIDIA builds. LiBan adds ``opencl`` and
-``metal`` in later phases; until then they report as not built.
+``metal``. A back end is available when its module imports and, for Metal,
+when a Metal GPU is present (macOS with pyobjc-framework-Metal).
 """
 
 import importlib
@@ -33,8 +34,13 @@ def available_backends():
     for name, (mod, _) in _BACKENDS.items():
         if name == "metal" and platform.system() != "Darwin":
             continue
-        if _importable(mod):
-            out.append(name)
+        if not _importable(mod):
+            continue
+        if name == "metal":
+            from liban._metal import metal_available
+            if not metal_available():
+                continue
+        out.append(name)
     return out
 
 

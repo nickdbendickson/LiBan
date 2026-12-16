@@ -5999,6 +5999,9 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
             if self._liban_backend_name == 'opencl':
                 from liban._opencl import OpenCLBackend
                 self._liban_backend = OpenCLBackend(self, verbose=getattr(self, 'verbose', False))
+            elif self._liban_backend_name == 'metal':
+                from liban._metal import MetalBackend
+                self._liban_backend = MetalBackend(self, verbose=getattr(self, 'verbose', False))
             else:
                 raise ValueError(f"LiBan: unknown back end {self._liban_backend_name!r}")
         return self._liban_backend
@@ -8925,8 +8928,9 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
     # property: it is a *process-global* OpenMP offload setting controlled by
     # the module function ``set_gpu_offload()`` (and only possible on a GPU
     # build). On a CPU-only build, 'unified' simply runs CPU-multicore.
-    # LiBan: 'opencl' runs the step on an OpenCL device (liban._opencl).
-    COMPUTE_MODES = ('legacy', 'unified', 'opencl')
+    # LiBan: 'opencl' runs the step on an OpenCL device (liban._opencl),
+    # 'metal' on an Apple GPU through Metal (liban._metal).
+    COMPUTE_MODES = ('legacy', 'unified', 'opencl', 'metal')
 
     def _mode2_mpi_available(self) -> bool:
         """True if ``sw_domain_gpu_ext`` was built with real C MPI support.
@@ -9044,7 +9048,7 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
         # (yields, operators, output) stays on ANUGA's legacy host path.
         self._liban_backend = None
         self._liban_backend_name = None
-        if mode == 'opencl':
+        if mode in ('opencl', 'metal'):
             self.multiprocessor_mode = MULTIPROCESSOR_OPENMP
             self.use_c_rk_loop = False
             self._liban_backend_name = mode
