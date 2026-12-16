@@ -1,13 +1,20 @@
-"""LiBan phase-2 gate: 200k-triangle dam-break, OpenCL fp64 vs ANUGA legacy.
+"""LiBan gate: 200k-triangle dam-break on a high datum.
 
-Pass = max depth difference <= 1 mm and volume within 0.01% at every yield.
-Run: python tools/liban_gate_bench.py [triangles] [zoffset_m] [sim_s]
+phase 2 (default): OpenCL fp64 vs ANUGA legacy -- pass = max depth diff <= 1 mm.
+phase 3 (--single): OpenCL fp32 with the local datum vs OpenCL fp64 -- pass =
+  max depth diff <= 1 cm and volume within 0.5%. On a device that promotes fp32
+  to double (e.g. PoCL CPU) this is optimistic; the authoritative fp32 gate is
+  Metal in phase 4.
+Run: python tools/liban_gate_bench.py [triangles] [zoffset_m] [sim_s] [--single]
 """
 import sys, time, numpy as np, anuga
+from liban import _opencl
 
-TRI = int(sys.argv[1]) if len(sys.argv) > 1 else 200000
-ZOFF = float(sys.argv[2]) if len(sys.argv) > 2 else 400.0
-SIM = float(sys.argv[3]) if len(sys.argv) > 3 else 120.0
+SINGLE = "--single" in sys.argv
+args = [a for a in sys.argv[1:] if not a.startswith("--")]
+TRI = int(args[0]) if len(args) > 0 else 200000
+ZOFF = float(args[1]) if len(args) > 1 else 400.0
+SIM = float(args[2]) if len(args) > 2 else 120.0
 
 
 def build():
@@ -33,9 +40,11 @@ def build():
     return d
 
 
-def run(mode):
+def run(mode, precision=None):
     d = build()
     d.set_compute_mode(mode)
+    if mode == "opencl" and precision is not None:
+        d._liban_backend = _opencl.attach(d, precision=precision, verbose=True)
     snaps, t0 = [], time.perf_counter()
     for _ in d.evolve(yieldstep=SIM / 4.0, finaltime=SIM):
         q = d.quantities
@@ -45,16 +54,27 @@ def run(mode):
     return snaps, time.perf_counter() - t0, d.number_of_triangles
 
 
-leg, t_leg, n = run("legacy")
-ocl, t_ocl, _ = run("opencl")
+if SINGLE:
+    ref, t_ref, n = run("opencl", "double")
+    cmp, t_cmp, _ = run("opencl", "single")
+    reflabel, cmplabel = "opencl-fp64", "opencl-fp32"
+    depth_gate, vol_gate = 1e-2, 5e-3
+else:
+    ref, t_ref, n = run("legacy")
+    cmp, t_cmp, _ = run("opencl")
+    reflabel, cmplabel = "legacy", "opencl"
+    depth_gate, vol_gate = 1e-3, 1e-4
+
 print(f"{n} triangles, {SIM:.0f} s sim")
-print(f"legacy {t_leg:.1f}s  opencl {t_ocl:.1f}s")
-worst_depth = 0.0
-for i, ((sl, hl, vl), (so, ho, vo)) in enumerate(zip(leg, ocl)):
+print(f"{reflabel} {t_ref:.1f}s  {cmplabel} {t_cmp:.1f}s")
+worst_depth, worst_vol = 0.0, 0.0
+for i, ((sl, hl, vl), (so, ho, vo)) in enumerate(zip(ref, cmp)):
     dd = float(np.max(np.abs(hl - ho)))
     worst_depth = max(worst_depth, dd)
     dv = abs(vl - vo) / max(abs(vl), 1.0)
-    print(f"  yield {i}: max|dh|={dd:.3e} m  vol legacy={vl:.3f} opencl={vo:.3f}  dvol={dv:.2e}")
-ok = worst_depth <= 1e-3
-print(f"GATE {'PASS' if ok else 'FAIL'}: worst max|dh| = {worst_depth*1000:.4f} mm (<= 1 mm)")
+    worst_vol = max(worst_vol, dv)
+    print(f"  yield {i}: max|dh|={dd:.3e} m  vol {reflabel}={vl:.3f} {cmplabel}={vo:.3f}  dvol={dv:.2e}")
+ok = worst_depth <= depth_gate and worst_vol <= vol_gate
+print(f"GATE {'PASS' if ok else 'FAIL'}: worst max|dh| = {worst_depth*1000:.4f} mm (<= {depth_gate*1000:.0f} mm), "
+      f"worst dvol = {worst_vol:.2e} (<= {vol_gate:.1e})")
 sys.exit(0 if ok else 1)

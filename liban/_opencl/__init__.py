@@ -10,15 +10,31 @@ step runs the same expressions in the same order as ANUGA's 'unified' mode:
 Only the time step comes back to the host each step. Centroid values come back
 at yield steps and around host-side fractional-step operators.
 
-Phase 2 scope: euler (DE0) and rk2 (DE1) time stepping in double precision;
-Reflective, Transmissive, Dirichlet and Time boundaries; flat or no Manning
-friction; riverwalls. Anything else raises NotImplementedError naming it.
+Scope: euler (DE0) and rk2 (DE1) time stepping; Reflective, Transmissive,
+Dirichlet and Time boundaries; flat or no Manning friction; riverwalls.
+Anything else raises NotImplementedError naming it.
+
+Precision
+---------
+The kernels are dual precision (one source, ``REAL`` working type). The back
+end runs in one of two modes, chosen per device:
+
+* ``double`` -- needs ``cl_khr_fp64``; bit-for-bit the ANUGA C algorithm.
+* ``single`` -- for GPUs with no fp64 (Apple Metal via its OpenCL-like path,
+  many consumer cards). To hold accuracy in fp32, stage and bed are stored
+  relative to a local datum ``Z0`` (the mean bed) and the mesh coordinates
+  relative to a local origin ``O`` (the lower-left corner). Both shifts cancel
+  exactly in real arithmetic -- every kernel expression is a difference of
+  stage/bed or of coordinates -- and lift fp32 accuracy by ~25x (see the
+  feasibility note). ``Z0``/``O`` are 0 in double mode, so the path is shared.
+
+``precision='auto'`` (default) picks double when the device has fp64, else
+single. Force it with ``precision=`` or ``LIBAN_OPENCL_PRECISION``.
 
 Copyright 2026 PierreD. Apache License 2.0 (see NOTICE).
 """
 
 import os
-import warnings
 
 import numpy as np
 import pyopencl as cl
@@ -32,7 +48,7 @@ REDUCE_GROUPS = 256      # partial minima the host finishes
 
 
 def list_devices():
-    """(platform, device) names of every OpenCL device that can run double precision."""
+    """(platform, device, has_fp64) for every OpenCL device."""
     out = []
     for p in cl.get_platforms():
         for d in p.get_devices():
@@ -40,10 +56,14 @@ def list_devices():
     return out
 
 
+def _list_all():
+    return [d for p in cl.get_platforms() for d in p.get_devices()]
+
+
 def _pick_device(device=None):
-    """Device by index or name substring; default prefers a GPU with fp64."""
+    """Device by index or name substring; default prefers a GPU."""
     want = device if device is not None else os.environ.get("LIBAN_OPENCL_DEVICE")
-    devs = [d for p in cl.get_platforms() for d in p.get_devices()]
+    devs = _list_all()
     if not devs:
         raise RuntimeError("LiBan OpenCL: no OpenCL devices found")
     if want is not None and str(want) != "":
@@ -53,19 +73,17 @@ def _pick_device(device=None):
             if str(want).lower() in d.name.lower():
                 return d
         raise RuntimeError(f"LiBan OpenCL: no device matching {want!r}; have {[d.name for d in devs]}")
-    fp64 = [d for d in devs if d.double_fp_config]
-    if not fp64:
-        raise RuntimeError("LiBan OpenCL: phase 2 needs a device with double precision (cl_khr_fp64)")
-    gpus = [d for d in fp64 if d.type & cl.device_type.GPU]
-    return (gpus or fp64)[0]
+    gpus = [d for d in devs if d.type & cl.device_type.GPU]
+    # Prefer a GPU, and among GPUs one with fp64 (lets 'auto' stay in double).
+    for pool in (gpus, devs):
+        fp64 = [d for d in pool if d.double_fp_config]
+        if fp64:
+            return fp64[0]
+    return (gpus or devs)[0]
 
 
 def _i64(a):
     return np.ascontiguousarray(a, dtype=np.int64).ravel()
-
-
-def _f64(a):
-    return np.ascontiguousarray(a, dtype=np.float64).ravel()
 
 
 def _i32(a):
@@ -75,24 +93,45 @@ def _i32(a):
 class OpenCLBackend:
     """Device copy of one ANUGA domain plus the step loop that runs on it."""
 
-    def __init__(self, domain, device=None, verbose=False):
+    def __init__(self, domain, device=None, precision=None, verbose=False):
         self.domain = domain
         self.device = _pick_device(device)
+        has_fp64 = bool(self.device.double_fp_config)
+        req = precision if precision is not None else os.environ.get("LIBAN_OPENCL_PRECISION", "auto")
+        req = str(req).lower()
+        if req in ("auto", ""):
+            req = "double" if has_fp64 else "single"
+        if req == "double" and not has_fp64:
+            raise RuntimeError(f"LiBan OpenCL: device {self.device.name!r} has no double precision "
+                               f"(cl_khr_fp64); use precision='single'")
+        if req not in ("double", "single"):
+            raise ValueError(f"LiBan OpenCL: precision must be 'double', 'single' or 'auto', not {req!r}")
+        self.precision = req
+        self.single = (req == "single")
+        self.real = np.float32 if self.single else np.float64
+        self.realsize = 4 if self.single else 8
+
         self.ctx = cl.Context([self.device])
         self.queue = cl.CommandQueue(self.ctx)
         with open(KERNEL_FILE) as f:
             src = f.read()
+        opts = ["-cl-fp32-correctly-rounded-divide-sqrt"]
+        if self.single:
+            opts.append("-DLIBAN_SINGLE")
         # No fast-math: the gate is agreement with ANUGA's C to round-off.
-        self.prg = cl.Program(self.ctx, src).build(options=["-cl-fp32-correctly-rounded-divide-sqrt"])
+        self.prg = cl.Program(self.ctx, src).build(options=opts)
         self.k = {kk.function_name: kk for kk in self.prg.all_kernels()}
+
         self._check_supported()
+        self._set_datum()
         self._alloc()
         self._init_boundaries()
         self.upload_state()
         self.host_dirty = False
         if verbose:
             print(f"LiBan OpenCL: {self.device.name} ({self.device.platform.name}), "
-                  f"{self.n} triangles, {self.nb} boundary edges")
+                  f"{self.precision}, {self.n} triangles, {self.nb} boundary edges"
+                  + (f", datum Z0={self.Z0:.3f} O=({self.Ox:.1f},{self.Oy:.1f})" if self.single else ""))
 
     # ------------------------------------------------------------------ setup
     def _check_supported(self):
@@ -116,6 +155,29 @@ class OpenCLBackend:
         if getattr(d, "vegetation_mode", 0):
             raise NotImplementedError("LiBan OpenCL: vegetation drag is not on the device yet")
 
+    def _set_datum(self):
+        """Local datum for the single-precision path; zero (no-op) in double."""
+        d = self.domain
+        if self.single:
+            bed = np.asarray(d.quantities["elevation"].centroid_values, dtype=np.float64)
+            self.Z0 = float(bed.mean()) if bed.size else 0.0
+            cc = np.asarray(d.centroid_coordinates, dtype=np.float64).reshape(-1, 2)
+            self.Ox = float(cc[:, 0].min()) if cc.size else 0.0
+            self.Oy = float(cc[:, 1].min()) if cc.size else 0.0
+        else:
+            self.Z0 = self.Ox = self.Oy = 0.0
+
+    def _real(self, a):
+        """Host array -> contiguous working-precision 1-D (no datum shift)."""
+        return np.ascontiguousarray(a, dtype=self.real).ravel()
+
+    def _real_coords(self, a):
+        """(.,2) coordinates -> working precision with the local origin removed."""
+        c = np.asarray(a, dtype=np.float64).reshape(-1, 2).copy()
+        c[:, 0] -= self.Ox
+        c[:, 1] -= self.Oy
+        return np.ascontiguousarray(c.ravel(), dtype=self.real)
+
     def _buf(self, host, rw=True):
         mf = cl.mem_flags
         flags = (mf.READ_WRITE if rw else mf.READ_ONLY) | mf.COPY_HOST_PTR
@@ -123,8 +185,8 @@ class OpenCLBackend:
             host = np.zeros(1, dtype=host.dtype)
         return cl.Buffer(self.ctx, flags, hostbuf=host)
 
-    def _zeros(self, n, dtype=np.float64):
-        return self._buf(np.zeros(max(int(n), 1), dtype=dtype))
+    def _zeros(self, n, dtype=None):
+        return self._buf(np.zeros(max(int(n), 1), dtype=dtype or self.real))
 
     def _alloc(self):
         d = self.domain
@@ -133,12 +195,12 @@ class OpenCLBackend:
         self.nb = nb = len(q["stage"].boundary_values)
         B = self._buf
         # geometry / connectivity (read only)
-        self.areas = B(_f64(d.areas), False)
-        self.radii = B(_f64(d.radii), False)
-        self.normals = B(_f64(d.normals), False)
-        self.edgelengths = B(_f64(d.edgelengths), False)
-        self.centroid_coords = B(_f64(d.centroid_coordinates), False)
-        self.edge_coords = B(_f64(d.edge_coordinates), False)
+        self.areas = B(self._real(d.areas), False)
+        self.radii = B(self._real(d.radii), False)
+        self.normals = B(self._real(d.normals), False)
+        self.edgelengths = B(self._real(d.edgelengths), False)
+        self.centroid_coords = B(self._real_coords(d.centroid_coordinates), False)
+        self.edge_coords = B(self._real_coords(d.edge_coordinates), False)
         self.neighbours = B(_i64(d.neighbours), False)
         self.neighbour_edges = B(_i64(d.neighbour_edges), False)
         self.surrogate_neighbours = B(_i64(d.surrogate_neighbours), False)
@@ -161,30 +223,29 @@ class OpenCLBackend:
         self.bed_ev, self.height_ev = self._zeros(3 * n), self._zeros(3 * n)
         self.stage_bv, self.xmom_bv, self.ymom_bv = self._zeros(nb), self._zeros(nb), self._zeros(nb)
         self.bed_bv, self.height_bv = self._zeros(nb), self._zeros(nb)
-        # riverwalls
+        # riverwalls (elevation rides the same datum as stage/bed)
         self.n_rw = np.int64(getattr(d, "number_of_riverwall_edges", 0) or 0)
         rw = getattr(d, "riverwallData", None)
         if self.n_rw > 0:
             self.ncol_rw = np.int64(rw.ncol_hydraulic_properties)
             self.edge_flux_type = B(_i64(d.edge_flux_type), False)
             self.edge_rw_counter = B(_i64(d.edge_river_wall_counter), False)
-            self.rw_elev = B(_f64(rw.riverwall_elevation), False)
+            self.rw_elev = B(self._real(np.asarray(rw.riverwall_elevation, dtype=np.float64) - self.Z0), False)
             self.rw_row = B(_i64(rw.hydraulic_properties_rowIndex), False)
-            self.rw_hp = B(_f64(rw.hydraulic_properties), False)
+            self.rw_hp = B(self._real(rw.hydraulic_properties), False)
         else:
             self.ncol_rw = np.int64(0)
             z = self._zeros(1, np.int64)
             self.edge_flux_type = self.edge_rw_counter = self.rw_row = z
             self.rw_elev = self.rw_hp = self._zeros(1)
         self.partial = self._zeros(REDUCE_GROUPS)
-        self.partial_host = np.empty(REDUCE_GROUPS)
+        self.partial_host = np.empty(REDUCE_GROUPS, dtype=self.real)
         self.global_size = ((n + LOCAL_SIZE - 1) // LOCAL_SIZE) * LOCAL_SIZE
 
     def _init_boundaries(self):
         """Per-type edge lists, in boundary_map order as ANUGA's gpu_ext builds them."""
         d = self.domain
         groups = {name: [] for name in SUPPORTED_BOUNDARIES}
-        self.value_bdry = []          # (B, n_edges) in edge order for Dirichlet+Time
         for tag, Bo in d.boundary_map.items():
             if Bo is None:
                 continue
@@ -215,10 +276,12 @@ class OpenCLBackend:
                         objs.append((Bo, len(ids)))
             m = int(self.bdry[name][0])
             vals = [self._zeros(m), self._zeros(m), self._zeros(m)]
-            self.value_sets.append((name, objs, vals, [np.zeros(m), np.zeros(m), np.zeros(m)]))
+            host = [np.zeros(m, dtype=self.real), np.zeros(m, dtype=self.real), np.zeros(m, dtype=self.real)]
+            self.value_sets.append((name, objs, vals, host))
         self._push_boundary_values(force=True)
 
     def _push_boundary_values(self, force=False):
+        # Component 0 is stage, so it rides the datum; 1/2 are momenta (datum-free).
         for name, objs, bufs, host in self.value_sets:
             if name == "Dirichlet_boundary" and not force:
                 continue
@@ -228,8 +291,9 @@ class OpenCLBackend:
                     v = Bo.dirichlet_values
                 else:
                     v = Bo.get_boundary_values()
-                for j in range(3):
-                    host[j][i:i + ne] = float(v[j])
+                host[0][i:i + ne] = self.real(float(v[0]) - self.Z0)
+                host[1][i:i + ne] = self.real(float(v[1]))
+                host[2][i:i + ne] = self.real(float(v[2]))
                 i += ne
             for j in range(3):
                 cl.enqueue_copy(self.queue, bufs[j], host[j])
@@ -238,10 +302,14 @@ class OpenCLBackend:
     def upload_state(self):
         """Host centroid values -> device (start, and after a yield or host operator)."""
         q = self.domain.quantities
+        # stage and elevation ride the local datum; the rest are datum-free.
+        shift = {"stage": self.Z0, "elevation": self.Z0}
         for buf, name in ((self.stage_cv, "stage"), (self.xmom_cv, "xmomentum"),
                           (self.ymom_cv, "ymomentum"), (self.bed_cv, "elevation"),
                           (self.friction_cv, "friction"), (self.height_cv, "height")):
-            cl.enqueue_copy(self.queue, buf, _f64(q[name].centroid_values))
+            vals = np.asarray(q[name].centroid_values, dtype=np.float64)
+            z = shift.get(name, 0.0)
+            cl.enqueue_copy(self.queue, buf, self._real(vals - z if z else vals))
         self.host_dirty = False
 
     def sync_from_device(self):
@@ -249,13 +317,16 @@ class OpenCLBackend:
         q = self.domain.quantities
         for buf, name in ((self.stage_cv, "stage"), (self.xmom_cv, "xmomentum"),
                           (self.ymom_cv, "ymomentum"), (self.height_cv, "height")):
-            out = np.empty(self.n)
+            out = np.empty(self.n, dtype=self.real)
             cl.enqueue_copy(self.queue, out, buf)
-            q[name].centroid_values[:] = out
+            vals = out.astype(np.float64)
+            if name == "stage" and self.Z0:
+                vals += self.Z0
+            q[name].centroid_values[:] = vals
         if getattr(self.domain, "max_speed", None) is not None:
-            out = np.empty(self.n)
+            out = np.empty(self.n, dtype=self.real)
             cl.enqueue_copy(self.queue, out, self.max_speed)
-            self.domain.max_speed[:] = out
+            self.domain.max_speed[:] = out.astype(np.float64)
         self.queue.finish()
         # The host may now be read or changed (operators, user code at a yield);
         # re-upload before the next device step.
@@ -268,8 +339,9 @@ class OpenCLBackend:
 
     def _prepare(self, do_backup):
         d = self.domain
+        R = self.real
         self._run("liban_prepare_step", self.n, np.int64(self.n), np.int32(do_backup), np.int32(0),
-                  np.float64(d.minimum_allowed_height), np.int64(d.extrapolate_velocity_second_order),
+                  R(d.minimum_allowed_height), np.int64(d.extrapolate_velocity_second_order),
                   self.stage_cv, self.xmom_cv, self.ymom_cv, self.bed_cv, self.height_cv,
                   self.areas, self.x_work, self.y_work,
                   self.stage_bk, self.xmom_bk, self.ymom_bk,
@@ -277,11 +349,12 @@ class OpenCLBackend:
 
     def _extrapolate(self):
         d = self.domain
-        self._run("liban_extrapolate_edges", self.n, np.int64(self.n), np.float64(0.0),
-                  np.float64(d.minimum_allowed_height), np.int64(d.extrapolate_velocity_second_order),
-                  np.float64(d.g),
-                  np.float64(d.beta_w), np.float64(d.beta_w_dry), np.float64(d.beta_uh),
-                  np.float64(d.beta_uh_dry), np.float64(d.beta_vh), np.float64(d.beta_vh_dry),
+        R = self.real
+        self._run("liban_extrapolate_edges", self.n, np.int64(self.n), R(0.0),
+                  R(d.minimum_allowed_height), np.int64(d.extrapolate_velocity_second_order),
+                  R(d.g),
+                  R(d.beta_w), R(d.beta_w_dry), R(d.beta_uh),
+                  R(d.beta_uh_dry), R(d.beta_vh), R(d.beta_vh_dry),
                   np.int32(0),
                   self.stage_cv, self.xmom_cv, self.ymom_cv, self.bed_cv, self.height_cv,
                   self.stage_ev, self.xmom_ev, self.ymom_ev, self.bed_ev, self.height_ev, self.friction_cv,
@@ -310,7 +383,8 @@ class OpenCLBackend:
 
     def _fluxes(self, substep):
         d = self.domain
-        self._run("liban_compute_fluxes", self.n, np.int64(self.n), np.float64(d.g), np.float64(d.epsilon),
+        R = self.real
+        self._run("liban_compute_fluxes", self.n, np.int64(self.n), R(d.g), R(d.epsilon),
                   np.int64(d.low_froude), np.int32(0), np.int32(substep),
                   self.stage_cv, self.bed_cv, self.height_cv,
                   self.stage_ev, self.xmom_ev, self.ymom_ev, self.height_ev, self.bed_ev,
@@ -325,15 +399,16 @@ class OpenCLBackend:
     def _min_dt(self):
         self.k["liban_min_reduce"](self.queue, (REDUCE_GROUPS * LOCAL_SIZE,), (LOCAL_SIZE,),
                                    np.int64(self.n), self.cell_dt, self.partial,
-                                   cl.LocalMemory(8 * LOCAL_SIZE))
+                                   cl.LocalMemory(self.realsize * LOCAL_SIZE))
         cl.enqueue_copy(self.queue, self.partial_host, self.partial)   # blocking
         return float(self.partial_host.min())
 
     def _update(self, timestep, do_saxpy):
         d = self.domain
-        self._run("liban_forcing_and_update", self.n, np.int64(self.n), np.float64(timestep),
-                  np.int32(1), np.int32(do_saxpy), np.float64(0.5), np.float64(0.5),
-                  np.float64(d.g), np.float64(d.minimum_allowed_height),
+        R = self.real
+        self._run("liban_forcing_and_update", self.n, np.int64(self.n), R(timestep),
+                  np.int32(1), np.int32(do_saxpy), R(0.5), R(0.5),
+                  R(d.g), R(d.minimum_allowed_height),
                   self.stage_cv, self.xmom_cv, self.ymom_cv, self.bed_cv, self.height_cv, self.friction_cv,
                   self.stage_eu, self.xmom_eu, self.ymom_eu,
                   self.stage_siu, self.xmom_siu, self.ymom_siu,
@@ -393,6 +468,6 @@ class OpenCLBackend:
         d.timestep = timestep
 
 
-def attach(domain, device=None, verbose=False):
+def attach(domain, device=None, precision=None, verbose=False):
     """Build the OpenCL back end for a domain whose boundaries are set."""
-    return OpenCLBackend(domain, device=device, verbose=verbose)
+    return OpenCLBackend(domain, device=device, precision=precision, verbose=verbose)

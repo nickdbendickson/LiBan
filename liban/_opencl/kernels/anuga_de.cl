@@ -5,9 +5,31 @@
 // Copyright 2004-2026 Australian National University, Geoscience Australia and
 // the ANUGA contributors; LiBan changes copyright 2026 PierreD.
 // Licensed under the Apache License, Version 2.0 (see LICENSE.txt and NOTICE).
+//
+// REAL is the working floating type. Default: fp64 (bit-for-bit ANUGA).
+// -D LIBAN_SINGLE builds in float for devices without fp64 (Apple Metal);
+// the host must then store stage and coordinates relative to a local datum.
+#ifdef LIBAN_SINGLE
+typedef float REAL;
+// ANUGA's bodies mix bare `0.0`/`1.0e-6` literals (double) with REAL values.
+// Without fp64 that makes fmax/fmin/sqrt/pow/fabs ambiguous, so route them
+// through REAL-typed wrappers that cast both operands. Defined before the
+// macros, so each wrapper's own body still binds the real float builtin.
+static inline REAL _liban_fmax(REAL a, REAL b) { return fmax(a, b); }
+static inline REAL _liban_fmin(REAL a, REAL b) { return fmin(a, b); }
+static inline REAL _liban_sqrt(REAL a) { return sqrt(a); }
+static inline REAL _liban_fabs(REAL a) { return fabs(a); }
+static inline REAL _liban_pow(REAL a, REAL b) { return pow(a, b); }
+#define fmax(a, b) _liban_fmax((REAL)(a), (REAL)(b))
+#define fmin(a, b) _liban_fmin((REAL)(a), (REAL)(b))
+#define sqrt(a) _liban_sqrt((REAL)(a))
+#define fabs(a) _liban_fabs((REAL)(a))
+#define pow(a, b) _liban_pow((REAL)(a), (REAL)(b))
+#else
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
+typedef double REAL;
+#endif
 typedef long anuga_int;
-typedef double anuga_geom_t;
 #define ANUGA_SEVEN_THIRDS (7.0 / 3.0)
 #define ANUGA_HFACTOR_A 0.3
 #define ANUGA_HFACTOR_B 0.1
@@ -22,14 +44,14 @@ typedef double anuga_geom_t;
 
 // Find qmin and qmax from three differences
 static inline void gpu_find_qmin_and_qmax_dq1_dq2(
-    double dq0, double dq1, double dq2,
-    double * restrict qmin, double * restrict qmax) {
+    REAL dq0, REAL dq1, REAL dq2,
+    REAL * restrict qmin, REAL * restrict qmax) {
     *qmax = fmax(fmax(dq0, fmax(dq0 + dq1, dq0 + dq2)), 0.0);
     *qmin = fmin(fmin(dq0, fmin(dq0 + dq1, dq0 + dq2)), 0.0);
 }
 
 // Find qmin and qmax from single difference
-static inline void gpu_compute_qmin_qmax_from_dq1(double dq1, double * restrict qmin, double * restrict qmax) {
+static inline void gpu_compute_qmin_qmax_from_dq1(REAL dq1, REAL * restrict qmin, REAL * restrict qmax) {
     if (dq1 >= 0.0) {
         *qmin = 0.0;
         *qmax = dq1;
@@ -40,12 +62,12 @@ static inline void gpu_compute_qmin_qmax_from_dq1(double dq1, double * restrict 
 }
 
 // Limit gradient to enforce monotonicity
-static inline void gpu_limit_gradient(double * restrict dqv, double qmin, double qmax, double beta_w) {
-    double r = 1000.0;
+static inline void gpu_limit_gradient(REAL * restrict dqv, REAL qmin, REAL qmax, REAL beta_w) {
+    REAL r = 1000.0;
 
-    double dq_x = dqv[0];
-    double dq_y = dqv[1];
-    double dq_z = dqv[2];
+    REAL dq_x = dqv[0];
+    REAL dq_y = dqv[1];
+    REAL dq_z = dqv[2];
 
     if (dq_x < -GPU_TINY) {
         r = fmin(r, qmin / dq_x);
@@ -63,7 +85,7 @@ static inline void gpu_limit_gradient(double * restrict dqv, double qmin, double
         r = fmin(r, qmax / dq_z);
     }
 
-    double phi = fmin(r * beta_w, 1.0);
+    REAL phi = fmin(r * beta_w, 1.0);
 
     dqv[0] *= phi;
     dqv[1] *= phi;
@@ -71,39 +93,39 @@ static inline void gpu_limit_gradient(double * restrict dqv, double qmin, double
 }
 
 // Largest fraction of an edge's gradient offset dq that stays within [lo, hi].
-static inline double gpu_edge_limit_ratio(double dq, double lo, double hi, double r) {
+static inline REAL gpu_edge_limit_ratio(REAL dq, REAL lo, REAL hi, REAL r) {
     if (dq < -GPU_TINY) return fmin(r, lo / dq);
     if (dq > GPU_TINY) return fmin(r, hi / dq);
     return r;
 }
 
 // Change to an edge offset dq that brings it between 0 and the prescribed dq_p.
-static inline double gpu_prescribed_excess(double dq, double dq_p) {
+static inline REAL gpu_prescribed_excess(REAL dq, REAL dq_p) {
     return fmin(fmax(dq, fmin(dq_p, 0.0)), fmax(dq_p, 0.0)) - dq;
 }
 
 // Compute edge values with gradient limiting (for typical case with 3 neighbors)
 static inline void gpu_calc_edge_values_with_gradient(
-    double cv_k, double cv_k0, double cv_k1, double cv_k2,
-    double dxv0, double dxv1, double dxv2,
-    double dyv0, double dyv1, double dyv2,
-    double dx1, double dx2, double dy1, double dy2,
-    double inv_area2, double beta_tmp, int prescribed_edges, double dq_p0, double dq_p1, double dq_p2,
-    double * restrict edge_values) {
+    REAL cv_k, REAL cv_k0, REAL cv_k1, REAL cv_k2,
+    REAL dxv0, REAL dxv1, REAL dxv2,
+    REAL dyv0, REAL dyv1, REAL dyv2,
+    REAL dx1, REAL dx2, REAL dy1, REAL dy2,
+    REAL inv_area2, REAL beta_tmp, int prescribed_edges, REAL dq_p0, REAL dq_p1, REAL dq_p2,
+    REAL * restrict edge_values) {
 
-    double dqv[3];
-    double dq0 = cv_k0 - cv_k;
-    double dq1 = cv_k1 - cv_k0;
-    double dq2 = cv_k2 - cv_k0;
+    REAL dqv[3];
+    REAL dq0 = cv_k0 - cv_k;
+    REAL dq1 = cv_k1 - cv_k0;
+    REAL dq2 = cv_k2 - cv_k0;
 
-    double a = (dy2 * dq1 - dy1 * dq2) * inv_area2;
-    double b = (dx1 * dq2 - dx2 * dq1) * inv_area2;
+    REAL a = (dy2 * dq1 - dy1 * dq2) * inv_area2;
+    REAL b = (dx1 * dq2 - dx2 * dq1) * inv_area2;
 
     dqv[0] = a * dxv0 + b * dyv0;
     dqv[1] = a * dxv1 + b * dyv1;
     dqv[2] = a * dxv2 + b * dyv2;
 
-    double qmin, qmax;
+    REAL qmin, qmax;
     gpu_find_qmin_and_qmax_dq1_dq2(dq0, dq1, dq2, &qmin, &qmax);
     if (prescribed_edges) {
         // A boundary edge has no neighbour, so the end of a smooth slope looks
@@ -116,7 +138,7 @@ static inline void gpu_calc_edge_values_with_gradient(
         // phi = bound/offset, and where both are tiny (a gradient running along the
         // boundary, as with a tangential velocity near zero) that ratio turns
         // round-off into a large change on the other edges, so CPU and GPU diverge.
-        double d, r2;
+        REAL d, r2;
         if (prescribed_edges & 1) {
             d = gpu_prescribed_excess(dqv[0], dq_p0);
             r2 = dxv0 * dxv0 + dyv0 * dyv0;
@@ -143,12 +165,12 @@ static inline void gpu_calc_edge_values_with_gradient(
         // cannot take a prescribed edge past its value. The small margin stops an
         // edge with no offset against a bound of 0 collapsing the gradient on
         // round-off alone.
-        double margin = 1.0e-6 * fmax(fabs(dqv[0]), fmax(fabs(dqv[1]), fabs(dqv[2])));
-        double r = 1000.0;
+        REAL margin = 1.0e-6 * fmax(fabs(dqv[0]), fmax(fabs(dqv[1]), fabs(dqv[2])));
+        REAL r = 1000.0;
         if (!(prescribed_edges & 1)) r = gpu_edge_limit_ratio(dqv[0], qmin - margin, qmax + margin, r);
         if (!(prescribed_edges & 2)) r = gpu_edge_limit_ratio(dqv[1], qmin - margin, qmax + margin, r);
         if (!(prescribed_edges & 4)) r = gpu_edge_limit_ratio(dqv[2], qmin - margin, qmax + margin, r);
-        double phi = fmin(r * beta_tmp, 1.0);
+        REAL phi = fmin(r * beta_tmp, 1.0);
         edge_values[0] = cv_k + phi * dqv[0];
         edge_values[1] = cv_k + phi * dqv[1];
         edge_values[2] = cv_k + phi * dqv[2];
@@ -162,7 +184,7 @@ static inline void gpu_calc_edge_values_with_gradient(
 }
 
 // Set constant edge values (for zero beta or boundary cases)
-static inline void gpu_set_constant_edge_values(double cv_k, double * restrict edge_values) {
+static inline void gpu_set_constant_edge_values(REAL cv_k, REAL * restrict edge_values) {
     edge_values[0] = cv_k;
     edge_values[1] = cv_k;
     edge_values[2] = cv_k;
@@ -170,12 +192,12 @@ static inline void gpu_set_constant_edge_values(double cv_k, double * restrict e
 
 // Compute dqv from gradient (for boundary case with single neighbor)
 static inline void gpu_compute_dqv_from_gradient(
-    double dq1, double dx2, double dy2,
-    double dxv0, double dxv1, double dxv2,
-    double dyv0, double dyv1, double dyv2,
-    double * restrict dqv) {
-    double a = dq1 * dx2;
-    double b = dq1 * dy2;
+    REAL dq1, REAL dx2, REAL dy2,
+    REAL dxv0, REAL dxv1, REAL dxv2,
+    REAL dyv0, REAL dyv1, REAL dyv2,
+    REAL * restrict dqv) {
+    REAL a = dq1 * dx2;
+    REAL b = dq1 * dy2;
 
     dqv[0] = a * dxv0 + b * dyv0;
     dqv[1] = a * dxv1 + b * dyv1;
@@ -187,20 +209,20 @@ static inline void gpu_compute_dqv_from_gradient(
 // ============================================================================
 
 // Rotate momentum components to align with edge normal
-static inline void gpu_rotate(double * restrict q, double n1, double n2) {
-    double q1 = q[1];
-    double q2 = q[2];
+static inline void gpu_rotate(REAL * restrict q, REAL n1, REAL n2) {
+    REAL q1 = q[1];
+    REAL q2 = q[2];
     q[1] = n1 * q1 + n2 * q2;
     q[2] = -n2 * q1 + n1 * q2;
 }
 
 // Compute velocity terms with zero-depth handling
 static inline void gpu_compute_velocity_terms(
-    double h, double h_edge,
-    double uh_raw, double vh_raw,
-    double * restrict u, double * restrict uh, double * restrict v, double * restrict vh) {
+    REAL h, REAL h_edge,
+    REAL uh_raw, REAL vh_raw,
+    REAL * restrict u, REAL * restrict uh, REAL * restrict v, REAL * restrict vh) {
     if (h_edge > 0.0) {
-        double inv_h_edge = 1.0 / h_edge;
+        REAL inv_h_edge = 1.0 / h_edge;
         *u = uh_raw * inv_h_edge;
         *uh = h * (*u);
         *v = vh_raw * inv_h_edge;
@@ -214,14 +236,14 @@ static inline void gpu_compute_velocity_terms(
 }
 
 // Compute local Froude number for low-Froude corrections
-static inline double gpu_compute_local_froude(
+static inline REAL gpu_compute_local_froude(
     anuga_int low_froude,
-    double u_left, double u_right,
-    double v_left, double v_right,
-    double soundspeed_left, double soundspeed_right) {
-    double numerator = u_right * u_right + u_left * u_left +
+    REAL u_left, REAL u_right,
+    REAL v_left, REAL v_right,
+    REAL soundspeed_left, REAL soundspeed_right) {
+    REAL numerator = u_right * u_right + u_left * u_left +
                        v_right * v_right + v_left * v_left;
-    double denominator = soundspeed_left * soundspeed_left +
+    REAL denominator = soundspeed_left * soundspeed_left +
                          soundspeed_right * soundspeed_right + 1.0e-10;
 
     // Bit 4 (LOW_FROUDE_TANGENTIAL_UPWIND) is a separate flag, see below
@@ -229,7 +251,7 @@ static inline double gpu_compute_local_froude(
     if (mode == 1) {
         return sqrt(fmax(0.001, fmin(1.0, numerator / denominator)));
     } else if (mode == 2) {
-        double fr = sqrt(numerator / denominator);
+        REAL fr = sqrt(numerator / denominator);
         return sqrt(fmin(1.0, 0.01 + fmax(fr - 0.01, 0.0)));
     } else {
         return 1.0;
@@ -237,34 +259,34 @@ static inline double gpu_compute_local_froude(
 }
 
 // Maximum wave speed (positive direction)
-static inline double gpu_compute_s_max(double u_left, double u_right,
-                                       double c_left, double c_right) {
-    double s = fmax(u_left + c_left, u_right + c_right);
+static inline REAL gpu_compute_s_max(REAL u_left, REAL u_right,
+                                       REAL c_left, REAL c_right) {
+    REAL s = fmax(u_left + c_left, u_right + c_right);
     return (s < 0.0) ? 0.0 : s;
 }
 
 // Minimum wave speed (negative direction)
-static inline double gpu_compute_s_min(double u_left, double u_right,
-                                       double c_left, double c_right) {
-    double s = fmin(u_left - c_left, u_right - c_right);
+static inline REAL gpu_compute_s_min(REAL u_left, REAL u_right,
+                                       REAL c_left, REAL c_right) {
+    REAL s = fmin(u_left - c_left, u_right - c_right);
     return (s > 0.0) ? 0.0 : s;
 }
 
 // Central flux function - Kurganov-Noelle-Petrova scheme
 static inline void gpu_flux_function_central(
-    double * restrict q_left, double * restrict q_right,
-    double h_left, double h_right,
-    double hle, double hre,
-    double n1, double n2,
-    double epsilon, double ze, double g,
-    double * restrict edgeflux, double * restrict max_speed, double * restrict pressure_flux,
+    REAL * restrict q_left, REAL * restrict q_right,
+    REAL h_left, REAL h_right,
+    REAL hle, REAL hre,
+    REAL n1, REAL n2,
+    REAL epsilon, REAL ze, REAL g,
+    REAL * restrict edgeflux, REAL * restrict max_speed, REAL * restrict pressure_flux,
     anuga_int low_froude) {
 
-    double uh_left, vh_left, u_left, v_left;
-    double uh_right, vh_right, u_right, v_right;
-    double soundspeed_left, soundspeed_right;
-    double q_left_rotated[3], q_right_rotated[3];
-    double flux_left[3], flux_right[3];
+    REAL uh_left, vh_left, u_left, v_left;
+    REAL uh_right, vh_right, u_right, v_right;
+    REAL soundspeed_left, soundspeed_right;
+    REAL q_left_rotated[3], q_right_rotated[3];
+    REAL flux_left[3], flux_right[3];
 
     // Copy and rotate to edge-aligned coordinates
     for (int i = 0; i < 3; i++) {
@@ -289,12 +311,12 @@ static inline void gpu_flux_function_central(
     soundspeed_left = sqrt(g * h_left);
     soundspeed_right = sqrt(g * h_right);
 
-    double local_fr = gpu_compute_local_froude(low_froude, u_left, u_right,
+    REAL local_fr = gpu_compute_local_froude(low_froude, u_left, u_right,
                                                v_left, v_right,
                                                soundspeed_left, soundspeed_right);
 
-    double s_max = gpu_compute_s_max(u_left, u_right, soundspeed_left, soundspeed_right);
-    double s_min = gpu_compute_s_min(u_left, u_right, soundspeed_left, soundspeed_right);
+    REAL s_max = gpu_compute_s_max(u_left, u_right, soundspeed_left, soundspeed_right);
+    REAL s_min = gpu_compute_s_min(u_left, u_right, soundspeed_left, soundspeed_right);
 
     // Physical fluxes
     flux_left[0] = u_left * h_left;
@@ -306,9 +328,9 @@ static inline void gpu_flux_function_central(
     flux_right[2] = u_right * vh_right;
 
     // Central upwind flux
-    double denom = s_max - s_min;
-    double inverse_denominator = 1.0 / fmax(denom, 1.0e-100);
-    double s_max_s_min = s_max * s_min;
+    REAL denom = s_max - s_min;
+    REAL inverse_denominator = 1.0 / fmax(denom, 1.0e-100);
+    REAL s_max_s_min = s_max * s_min;
 
     if (denom < epsilon) {
         // Both wave speeds very small
@@ -320,15 +342,15 @@ static inline void gpu_flux_function_central(
     } else {
         *max_speed = fmax(s_max, -s_min);
 
-        double flux_0 = s_max * flux_left[0] - s_min * flux_right[0];
+        REAL flux_0 = s_max * flux_left[0] - s_min * flux_right[0];
         flux_0 += s_max_s_min * (fmax(q_right_rotated[0], ze) - fmax(q_left_rotated[0], ze));
         edgeflux[0] = flux_0 * inverse_denominator;
 
-        double flux_1 = s_max * flux_left[1] - s_min * flux_right[1];
+        REAL flux_1 = s_max * flux_left[1] - s_min * flux_right[1];
         flux_1 += local_fr * s_max_s_min * (uh_right - uh_left);
         edgeflux[1] = flux_1 * inverse_denominator;
 
-        double flux_2 = s_max * flux_left[2] - s_min * flux_right[2];
+        REAL flux_2 = s_max * flux_left[2] - s_min * flux_right[2];
         flux_2 += local_fr * s_max_s_min * (vh_right - vh_left);
         edgeflux[2] = flux_2 * inverse_denominator;
 
@@ -366,35 +388,35 @@ static inline void gpu_flux_function_central(
 //   h1, h2: depth ratio blend parameters (typically 1.0, 1.5)
 //   max_speed_local: pointer to max wave speed (updated)
 static inline void gpu_adjust_edgeflux_with_weir(
-    double * restrict edgeflux,
-    double h_left, double h_right,
-    double g, double weir_height,
-    double Qfactor,
-    double s1, double s2,
-    double h1, double h2,
-    double * restrict max_speed_local) {
+    REAL * restrict edgeflux,
+    REAL h_left, REAL h_right,
+    REAL g, REAL weir_height,
+    REAL Qfactor,
+    REAL s1, REAL s2,
+    REAL h1, REAL h2,
+    REAL * restrict max_speed_local) {
 
     // No flux if both sides are dry
     if ((h_left <= 0.0) && (h_right <= 0.0)) {
         return;
     }
 
-    double twothirds = 2.0 / 3.0;
-    double minhd = fmin(h_left, h_right);
-    double maxhd = fmax(h_left, h_right);
+    REAL twothirds = 2.0 / 3.0;
+    REAL minhd = fmin(h_left, h_right);
+    REAL maxhd = fmax(h_left, h_right);
 
     // 'Raw' weir discharge = Qfactor * 2/3 * H * sqrt(2/3 * g * H)
-    double rw = Qfactor * twothirds * maxhd * sqrt(twothirds * g * maxhd);
+    REAL rw = Qfactor * twothirds * maxhd * sqrt(twothirds * g * maxhd);
 
     // Factor for Villemonte correction (using minimum head)
-    double rw2 = Qfactor * twothirds * minhd * sqrt(twothirds * g * minhd);
+    REAL rw2 = Qfactor * twothirds * minhd * sqrt(twothirds * g * minhd);
 
     // Useful ratios
-    double rwRat = rw2 / fmax(rw, 1.0e-100);
-    double hdRat = minhd / fmax(maxhd, 1.0e-100);
+    REAL rwRat = rw2 / fmax(rw, 1.0e-100);
+    REAL hdRat = minhd / fmax(maxhd, 1.0e-100);
 
     // (tailwater height above weir) / weir_height ratio
-    double hdWrRat = minhd / fmax(weir_height, 1.0e-100);
+    REAL hdWrRat = minhd / fmax(weir_height, 1.0e-100);
 
     // Villemonte (1947) corrected weir flow with submergence
     // Q = Q1 * (1 - Q2/Q1)^0.385
@@ -411,14 +433,14 @@ static inline void gpu_adjust_edgeflux_with_weir(
         // and between hdWrRat = h1 and h2
 
         // Weight to transition to shallow water equation flow
-        double w1 = fmin(fmax(hdRat - s1, 0.0) / (s2 - s1), 1.0);
+        REAL w1 = fmin(fmax(hdRat - s1, 0.0) / (s2 - s1), 1.0);
 
         // Adjust again when the head is too deep relative to the weir height
-        double w2 = fmin(fmax(hdWrRat - h1, 0.0) / (h2 - h1), 1.0);
+        REAL w2 = fmin(fmax(hdWrRat - h1, 0.0) / (h2 - h1), 1.0);
 
-        double newFlux = (rw * (1.0 - w1) + w1 * edgeflux[0]) * (1.0 - w2) + w2 * edgeflux[0];
+        REAL newFlux = (rw * (1.0 - w1) + w1 * edgeflux[0]) * (1.0 - w2) + w2 * edgeflux[0];
 
-        double scaleFlux;
+        REAL scaleFlux;
         if (fabs(edgeflux[0]) > 1.0e-100) {
             scaleFlux = newFlux / edgeflux[0];
         } else {
@@ -461,94 +483,94 @@ static inline void gpu_adjust_edgeflux_with_weir(
 //   Cd_through:              discharge coefficient (0 = impermeable, default)
 //   max_speed_local:         updated with orifice exit velocity if significant
 static inline void gpu_adjust_edgeflux_with_throughflow(
-    double * restrict edgeflux,
-    double stage_left, double stage_right,
-    double z_bed_left, double z_bed_right,
-    double z_wall, double g,
-    double Cd_through,
-    double * restrict max_speed_local) {
+    REAL * restrict edgeflux,
+    REAL stage_left, REAL stage_right,
+    REAL z_bed_left, REAL z_bed_right,
+    REAL z_wall, REAL g,
+    REAL Cd_through,
+    REAL * restrict max_speed_local) {
 
     if (Cd_through <= 0.0) return;
 
     // Submerged depth on each side (depth of water below the wall crest)
-    double h_left_sub  = fmax(fmin(stage_left,  z_wall) - z_bed_left,  0.0);
-    double h_right_sub = fmax(fmin(stage_right, z_wall) - z_bed_right, 0.0);
+    REAL h_left_sub  = fmax(fmin(stage_left,  z_wall) - z_bed_left,  0.0);
+    REAL h_right_sub = fmax(fmin(stage_right, z_wall) - z_bed_right, 0.0);
 
     // h_eff = upstream (driving-side) submerged depth.
     // min() was rejected: gives zero when downstream is dry, which is wrong
     // for culvert and seepage models (the common levee-against-dry-floodplain case).
-    double h_eff = (stage_left >= stage_right) ? h_left_sub : h_right_sub;
+    REAL h_eff = (stage_left >= stage_right) ? h_left_sub : h_right_sub;
 
     if (h_eff <= 0.0) return;
 
-    double delta_stage = stage_left - stage_right;
-    double abs_delta   = fabs(delta_stage);
+    REAL delta_stage = stage_left - stage_right;
+    REAL abs_delta   = fabs(delta_stage);
     if (abs_delta <= 0.0) return;
 
-    double Q_through = Cd_through * h_eff * sqrt(2.0 * g * abs_delta);
+    REAL Q_through = Cd_through * h_eff * sqrt(2.0 * g * abs_delta);
     if (stage_right > stage_left) Q_through = -Q_through;
 
     edgeflux[0] += Q_through;
     // Momentum: zero for first implementation (conservative)
 
     // Update max_speed estimate for stable timestep control
-    double speed_est = Cd_through * sqrt(2.0 * g * abs_delta);
+    REAL speed_est = Cd_through * sqrt(2.0 * g * abs_delta);
     if (speed_est > *max_speed_local) {
         *max_speed_local = speed_est;
     }
 }
 
-static inline int core_dry_among_dry_neighbours(__global const double *height_cv,
+static inline int core_dry_among_dry_neighbours(__global const REAL *height_cv,
                                                 anuga_int k, anuga_int k0,
                                                 anuga_int k1, anuga_int k2,
-                                                double minimum_allowed_height)
+                                                REAL minimum_allowed_height)
 {
     return ((height_cv[k0] < minimum_allowed_height) || (k0 == k)) &&
            ((height_cv[k1] < minimum_allowed_height) || (k1 == k)) &&
            ((height_cv[k2] < minimum_allowed_height) || (k2 == k));
 }
-static inline double core_ader_friction_factor(double g, double eta, double zs,
-                                               double eps, double seven_thirds,
-                                               double h_e, double uh_e,
-                                               double vh_e, double dt) {
+static inline REAL core_ader_friction_factor(REAL g, REAL eta, REAL zs,
+                                               REAL eps, REAL seven_thirds,
+                                               REAL h_e, REAL uh_e,
+                                               REAL vh_e, REAL dt) {
     if (eta <= 1.0e-16 || dt == 0.0 || h_e < eps) {
         return 1.0;
     }
-    double speed = sqrt(uh_e * uh_e + vh_e * vh_e);
+    REAL speed = sqrt(uh_e * uh_e + vh_e * vh_e);
     if (speed == 0.0) {
         return 1.0;
     }
-    double gamma = g * eta * eta * zs * speed / pow(h_e, seven_thirds);
+    REAL gamma = g * eta * eta * zs * speed / pow(h_e, seven_thirds);
     return 1.0 / (1.0 + gamma * dt);
 }
 static inline void gpu_cell_forcing_update(
-    anuga_int k, double timestep, int apply_manning, int do_saxpy,
-    double a, double b, double g, double minimum_allowed_height,
-    double seven_thirds,
-    double eu_stage, double eu_xmom, double eu_ymom,
-    __global double * restrict stage_cv, __global double * restrict xmom_cv,
-    __global double * restrict ymom_cv, __global double * restrict bed_cv,
-    __global double * restrict height_cv, __global double * restrict friction_cv,
-    __global double * restrict stage_siu, __global double * restrict xmom_siu,
-    __global double * restrict ymom_siu,
-    __global double * restrict stage_bk, __global double * restrict xmom_bk,
-    __global double * restrict ymom_bk) {
+    anuga_int k, REAL timestep, int apply_manning, int do_saxpy,
+    REAL a, REAL b, REAL g, REAL minimum_allowed_height,
+    REAL seven_thirds,
+    REAL eu_stage, REAL eu_xmom, REAL eu_ymom,
+    __global REAL * restrict stage_cv, __global REAL * restrict xmom_cv,
+    __global REAL * restrict ymom_cv, __global REAL * restrict bed_cv,
+    __global REAL * restrict height_cv, __global REAL * restrict friction_cv,
+    __global REAL * restrict stage_siu, __global REAL * restrict xmom_siu,
+    __global REAL * restrict ymom_siu,
+    __global REAL * restrict stage_bk, __global REAL * restrict xmom_bk,
+    __global REAL * restrict ymom_bk) {
 
-    double stage_c = stage_cv[k];
-    double xmom_c = xmom_cv[k];
-    double ymom_c = ymom_cv[k];
+    REAL stage_c = stage_cv[k];
+    REAL xmom_c = xmom_cv[k];
+    REAL ymom_c = ymom_cv[k];
 
-    double s_siu = stage_siu[k];
-    double x_siu = xmom_siu[k];
-    double y_siu = ymom_siu[k];
+    REAL s_siu = stage_siu[k];
+    REAL x_siu = xmom_siu[k];
+    REAL y_siu = ymom_siu[k];
 
     if (apply_manning) {
-        double S = 0.0;
-        double eta = friction_cv[k];
-        double abs_mom = sqrt(xmom_c * xmom_c + ymom_c * ymom_c);
+        REAL S = 0.0;
+        REAL eta = friction_cv[k];
+        REAL abs_mom = sqrt(xmom_c * xmom_c + ymom_c * ymom_c);
 
         if (eta > 1.0e-15) {  // ETA_SMALL
-            double h = stage_c - bed_cv[k];
+            REAL h = stage_c - bed_cv[k];
             if (h >= minimum_allowed_height) {
                 S = -g * eta * eta * abs_mom;
                 S /= pow(h, seven_thirds);
@@ -560,11 +582,11 @@ static inline void gpu_cell_forcing_update(
 
     // Explicit + semi-implicit update (single-division form; see
     // core_update_conserved_quantities for the derivation)
-    double stage_new = stage_c + timestep * eu_stage;
-    double xmom_new  = xmom_c  + timestep * eu_xmom;
-    double ymom_new  = ymom_c  + timestep * eu_ymom;
+    REAL stage_new = stage_c + timestep * eu_stage;
+    REAL xmom_new  = xmom_c  + timestep * eu_xmom;
+    REAL ymom_new  = ymom_c  + timestep * eu_ymom;
 
-    double num;
+    REAL num;
 
     num = stage_c - timestep * s_siu;
     if (stage_c != 0.0 && num * stage_c > 0.0) stage_new = stage_new * stage_c / num;
@@ -593,25 +615,25 @@ static inline void gpu_cell_forcing_update(
 
 __kernel void liban_prepare_step(
     const anuga_int n, const int do_backup, const int zero_eu,
-    const double minimum_allowed_height, const anuga_int extrapolate_velocity_second_order,
-    __global double * restrict stage_cv, __global double * restrict xmom_cv, __global double * restrict ymom_cv, __global double * restrict bed_cv, __global double * restrict height_cv,
-    __global const anuga_geom_t * restrict areas, __global double * restrict x_centroid_work, __global double * restrict y_centroid_work,
-    __global double * restrict stage_bk, __global double * restrict xmom_bk, __global double * restrict ymom_bk,
-    __global double * restrict stage_eu, __global double * restrict xmom_eu, __global double * restrict ymom_eu, __global double * restrict mass_error_cell)
+    const REAL minimum_allowed_height, const anuga_int extrapolate_velocity_second_order,
+    __global REAL * restrict stage_cv, __global REAL * restrict xmom_cv, __global REAL * restrict ymom_cv, __global REAL * restrict bed_cv, __global REAL * restrict height_cv,
+    __global const REAL * restrict areas, __global REAL * restrict x_centroid_work, __global REAL * restrict y_centroid_work,
+    __global REAL * restrict stage_bk, __global REAL * restrict xmom_bk, __global REAL * restrict ymom_bk,
+    __global REAL * restrict stage_eu, __global REAL * restrict xmom_eu, __global REAL * restrict ymom_eu, __global REAL * restrict mass_error_cell)
 {
     const anuga_int q = get_global_id(0);
     if (q >= n) return;
     __global const anuga_int *iter = 0;   /* ANUGA's active-set list: LiBan runs every cell */
     /* LiBan: passive tracers are not on the OpenCL path yet (n_tracers == 0). */
     const anuga_int n_tracers = 0;
-    __global double *t_cons = 0, *t_cv = 0, *t_bk = 0, *t_eu = 0;
-    double mass_error = 0.0;
+    __global REAL *t_cons = 0, *t_cv = 0, *t_bk = 0, *t_eu = 0;
+    REAL mass_error = 0.0;
     {
         const anuga_int k = iter ? iter[q] : q;
-        double stage = stage_cv[k];
-        double bed = bed_cv[k];
-        double xmom = xmom_cv[k];
-        double ymom = ymom_cv[k];
+        REAL stage = stage_cv[k];
+        REAL bed = bed_cv[k];
+        REAL xmom = xmom_cv[k];
+        REAL ymom = ymom_cv[k];
 
         if (zero_eu) {
             stage_eu[k] = 0.0;
@@ -627,7 +649,7 @@ __kernel void liban_prepare_step(
         }
 
         // Protect (core_protect's logic, in registers)
-        double h = stage - bed;
+        REAL h = stage - bed;
         if (h < minimum_allowed_height) {
             xmom = 0.0;
             ymom = 0.0;
@@ -639,16 +661,16 @@ __kernel void liban_prepare_step(
         stage_cv[k] = stage;
 
         // Extrapolate centroid pass (velocity into the work arrays)
-        double dk = fmax(stage - bed, 0.0);
+        REAL dk = fmax(stage - bed, 0.0);
         height_cv[k] = dk;
 
         int is_dry = (dk <= minimum_allowed_height);
         int extrapolate = (extrapolate_velocity_second_order == 1) && (dk > minimum_allowed_height);
 
-        double xmom_out = is_dry ? 0.0 : xmom;
-        double ymom_out = is_dry ? 0.0 : ymom;
+        REAL xmom_out = is_dry ? 0.0 : xmom;
+        REAL ymom_out = is_dry ? 0.0 : ymom;
 
-        double inv_dk = extrapolate ? (1.0 / dk) : 1.0;
+        REAL inv_dk = extrapolate ? (1.0 / dk) : 1.0;
 
         x_centroid_work[k] = xmom_out * inv_dk;
         y_centroid_work[k] = ymom_out * inv_dk;
@@ -658,15 +680,15 @@ __kernel void liban_prepare_step(
 
         if (n_tracers > 0) {
 #ifdef CPU_ONLY_MODE
-            double * restrict t_cons = D->tracer_conserved_values;
-            double * restrict t_cv   = D->tracer_centroid_values;
-            double * restrict t_bk   = D->tracer_backup_values;
-            double * restrict t_eu   = D->tracer_explicit_update;
+            REAL * restrict t_cons = D->tracer_conserved_values;
+            REAL * restrict t_cv   = D->tracer_centroid_values;
+            REAL * restrict t_bk   = D->tracer_backup_values;
+            REAL * restrict t_eu   = D->tracer_explicit_update;
 #endif
-            const double inv_h = is_dry ? 0.0 : (1.0 / dk);
+            const REAL inv_h = is_dry ? 0.0 : (1.0 / dk);
             for (anuga_int s = 0; s < n_tracers; s++) {
                 const anuga_int idx = s * n + k;
-                const double m = t_cons[idx];
+                const REAL m = t_cons[idx];
                 if (do_backup) t_bk[idx] = m;
                 if (zero_eu)   t_eu[idx] = 0.0;
                 t_cv[idx] = m * inv_h;
@@ -677,69 +699,69 @@ __kernel void liban_prepare_step(
 }
 
 __kernel void liban_extrapolate_edges(
-    const anuga_int n, const double predictor_dt,
-    const double minimum_allowed_height, const anuga_int extrapolate_velocity_second_order, const double g_pred,
-    const double beta_w, const double beta_w_dry, const double beta_uh, const double beta_uh_dry,
-    const double beta_vh, const double beta_vh_dry, const int sloped_mannings,
-    __global double * restrict stage_cv, __global double * restrict xmom_cv, __global double * restrict ymom_cv, __global double * restrict bed_cv, __global double * restrict height_cv,
-    __global double * restrict stage_ev, __global double * restrict xmom_ev, __global double * restrict ymom_ev, __global double * restrict bed_ev, __global double * restrict height_ev, __global double * restrict friction_cv,
-    __global const anuga_geom_t * restrict centroid_coords, __global const anuga_geom_t * restrict edge_coords,
+    const anuga_int n, const REAL predictor_dt,
+    const REAL minimum_allowed_height, const anuga_int extrapolate_velocity_second_order, const REAL g_pred,
+    const REAL beta_w, const REAL beta_w_dry, const REAL beta_uh, const REAL beta_uh_dry,
+    const REAL beta_vh, const REAL beta_vh_dry, const int sloped_mannings,
+    __global REAL * restrict stage_cv, __global REAL * restrict xmom_cv, __global REAL * restrict ymom_cv, __global REAL * restrict bed_cv, __global REAL * restrict height_cv,
+    __global REAL * restrict stage_ev, __global REAL * restrict xmom_ev, __global REAL * restrict ymom_ev, __global REAL * restrict bed_ev, __global REAL * restrict height_ev, __global REAL * restrict friction_cv,
+    __global const REAL * restrict centroid_coords, __global const REAL * restrict edge_coords,
     __global const anuga_int * restrict surrogate_neighbours, __global const anuga_int * restrict number_of_boundaries,
-    __global double * restrict x_centroid_work, __global double * restrict y_centroid_work,
+    __global REAL * restrict x_centroid_work, __global REAL * restrict y_centroid_work,
     __global const anuga_int * restrict neighbours, __global const anuga_int * restrict boundary_limit_mask,
-    __global double * restrict stage_bv, __global double * restrict xmom_bv, __global double * restrict ymom_bv)
+    __global REAL * restrict stage_bv, __global REAL * restrict xmom_bv, __global REAL * restrict ymom_bv)
 {
     const anuga_int q = get_global_id(0);
     if (q >= n) return;
     __global const anuga_int *iter = 0;   /* ANUGA's active-set list: LiBan runs every cell */
-    const double a_tmp = ANUGA_HFACTOR_A;
-    const double b_tmp = ANUGA_HFACTOR_B;
-    const double c_tmp = 1.0 / (a_tmp - b_tmp);
-    const double d_tmp = 1.0 - (c_tmp * a_tmp);
+    const REAL a_tmp = ANUGA_HFACTOR_A;
+    const REAL b_tmp = ANUGA_HFACTOR_B;
+    const REAL c_tmp = 1.0 / (a_tmp - b_tmp);
+    const REAL d_tmp = 1.0 - (c_tmp * a_tmp);
     /* LiBan: passive tracers are not on the OpenCL path yet (n_tracers == 0). */
     const anuga_int n_tracers = 0;
-    const double beta_tracer = 0.0;
-    __global double *t_cv = 0, *t_ev = 0;
+    const REAL beta_tracer = 0.0;
+    __global REAL *t_cv = 0, *t_ev = 0;
     {
         const anuga_int k = iter ? iter[q] : q;
         anuga_int k2 = k * 2;
         anuga_int k3 = k * 3;
         anuga_int k6 = k * 6;
 
-        double xv0 = edge_coords[k6 + 0];
-        double yv0 = edge_coords[k6 + 1];
-        double xv1 = edge_coords[k6 + 2];
-        double yv1 = edge_coords[k6 + 3];
-        double xv2 = edge_coords[k6 + 4];
-        double yv2 = edge_coords[k6 + 5];
+        REAL xv0 = edge_coords[k6 + 0];
+        REAL yv0 = edge_coords[k6 + 1];
+        REAL xv1 = edge_coords[k6 + 2];
+        REAL yv1 = edge_coords[k6 + 3];
+        REAL xv2 = edge_coords[k6 + 4];
+        REAL yv2 = edge_coords[k6 + 5];
 
-        double x = centroid_coords[k2 + 0];
-        double y = centroid_coords[k2 + 1];
+        REAL x = centroid_coords[k2 + 0];
+        REAL y = centroid_coords[k2 + 1];
 
-        double dxv0 = xv0 - x;
-        double dxv1 = xv1 - x;
-        double dxv2 = xv2 - x;
-        double dyv0 = yv0 - y;
-        double dyv1 = yv1 - y;
-        double dyv2 = yv2 - y;
+        REAL dxv0 = xv0 - x;
+        REAL dxv1 = xv1 - x;
+        REAL dxv2 = xv2 - x;
+        REAL dyv0 = yv0 - y;
+        REAL dyv1 = yv1 - y;
+        REAL dyv2 = yv2 - y;
 
         anuga_int k0 = surrogate_neighbours[k3 + 0];
         anuga_int k1 = surrogate_neighbours[k3 + 1];
         anuga_int sn2 = surrogate_neighbours[k3 + 2];
 
-        double x0 = centroid_coords[2 * k0 + 0];
-        double y0 = centroid_coords[2 * k0 + 1];
-        double x1 = centroid_coords[2 * k1 + 0];
-        double y1 = centroid_coords[2 * k1 + 1];
-        double x2 = centroid_coords[2 * sn2 + 0];
-        double y2 = centroid_coords[2 * sn2 + 1];
+        REAL x0 = centroid_coords[2 * k0 + 0];
+        REAL y0 = centroid_coords[2 * k0 + 1];
+        REAL x1 = centroid_coords[2 * k1 + 0];
+        REAL y1 = centroid_coords[2 * k1 + 1];
+        REAL x2 = centroid_coords[2 * sn2 + 0];
+        REAL y2 = centroid_coords[2 * sn2 + 1];
 
-        double dx1 = x1 - x0;
-        double dx2 = x2 - x0;
-        double dy1 = y1 - y0;
-        double dy2 = y2 - y0;
+        REAL dx1 = x1 - x0;
+        REAL dx2 = x2 - x0;
+        REAL dy1 = y1 - y0;
+        REAL dy2 = y2 - y0;
 
-        double area2 = dy2 * dx1 - dy1 * dx2;
+        REAL area2 = dy2 * dx1 - dy1 * dx2;
 
         int dry = core_dry_among_dry_neighbours(height_cv, k, k0, k1, sn2,
                                                 minimum_allowed_height);
@@ -754,11 +776,11 @@ __kernel void liban_extrapolate_edges(
         int num_boundaries = number_of_boundaries[k];
 
         if (num_boundaries == 3) {
-            double stage_c = stage_cv[k];
-            double xmom_c = x_centroid_work[k];
-            double ymom_c = y_centroid_work[k];
-            double height_c = height_cv[k];
-            double bed_c = bed_cv[k];
+            REAL stage_c = stage_cv[k];
+            REAL xmom_c = x_centroid_work[k];
+            REAL ymom_c = y_centroid_work[k];
+            REAL height_c = height_cv[k];
+            REAL bed_c = bed_cv[k];
 
             for (int i = 0; i < 3; i++) {
                 stage_ev[k3 + i] = stage_c;
@@ -770,11 +792,11 @@ __kernel void liban_extrapolate_edges(
 
             if (n_tracers > 0) {
 #ifdef CPU_ONLY_MODE
-                double * restrict t_cv = D->tracer_centroid_values;
-                double * restrict t_ev = D->tracer_edge_values;
+                REAL * restrict t_cv = D->tracer_centroid_values;
+                REAL * restrict t_ev = D->tracer_edge_values;
 #endif
                 for (anuga_int sidx = 0; sidx < n_tracers; sidx++) {
-                    double tc = t_cv[sidx * n + k];
+                    REAL tc = t_cv[sidx * n + k];
                     t_ev[sidx * 3 * n + k3 + 0] = tc;
                     t_ev[sidx * 3 * n + k3 + 1] = tc;
                     t_ev[sidx * 3 * n + k3 + 2] = tc;
@@ -782,40 +804,40 @@ __kernel void liban_extrapolate_edges(
             }
 
         } else if (num_boundaries <= 1) {
-            double hc = height_cv[k];
-            double h0 = height_cv[k0];
-            double h1 = height_cv[k1];
-            double h2 = height_cv[sn2];
+            REAL hc = height_cv[k];
+            REAL h0 = height_cv[k0];
+            REAL h1 = height_cv[k1];
+            REAL h2 = height_cv[sn2];
 
-            double hmin = fmin(fmin(h0, fmin(h1, h2)), hc);
-            double hmax = fmax(fmax(h0, fmax(h1, h2)), hc);
+            REAL hmin = fmin(fmin(h0, fmin(h1, h2)), hc);
+            REAL hmax = fmax(fmax(h0, fmax(h1, h2)), hc);
 
-            double tmp1 = c_tmp * fmax(hmin, 0.0) / fmax(hc, 1.0e-06) + d_tmp;
-            double tmp2 = c_tmp * fmax(hc, 0.0) / fmax(hmax, 1.0e-06) + d_tmp;
-            double hfactor = fmax(0.0, fmin(tmp1, fmin(tmp2, 1.0)));
+            REAL tmp1 = c_tmp * fmax(hmin, 0.0) / fmax(hc, 1.0e-06) + d_tmp;
+            REAL tmp2 = c_tmp * fmax(hc, 0.0) / fmax(hmax, 1.0e-06) + d_tmp;
+            REAL hfactor = fmax(0.0, fmin(tmp1, fmin(tmp2, 1.0)));
 
             hfactor = fmin(1.2 * fmax(hmin - minimum_allowed_height, 0.0) /
                            (fmax(hmin, 0.0) + minimum_allowed_height), hfactor);
 
-            double inv_area2 = 1.0 / area2;
-            double edge_vals[3];
+            REAL inv_area2 = 1.0 / area2;
+            REAL edge_vals[3];
 
             // Edges whose boundary condition prescribes the value: bound them by
             // that value, but only where the edge depth cannot come near zero.
             int stage_edges = 0, mom_edges = 0;
-            double dq_stage0 = 0.0, dq_stage1 = 0.0, dq_stage2 = 0.0;
-            double dq_height0 = 0.0, dq_height1 = 0.0, dq_height2 = 0.0;
-            double dq_u0 = 0.0, dq_u1 = 0.0, dq_u2 = 0.0;
-            double dq_v0 = 0.0, dq_v1 = 0.0, dq_v2 = 0.0;
+            REAL dq_stage0 = 0.0, dq_stage1 = 0.0, dq_stage2 = 0.0;
+            REAL dq_height0 = 0.0, dq_height1 = 0.0, dq_height2 = 0.0;
+            REAL dq_u0 = 0.0, dq_u1 = 0.0, dq_u2 = 0.0;
+            REAL dq_v0 = 0.0, dq_v1 = 0.0, dq_v2 = 0.0;
             int limit_mask = (int)boundary_limit_mask[k];
             if (limit_mask && 2.0 * fmax(hmax - hc, hc - hmin) < hc) {
-                double dz1 = bed_cv[k1] - bed_cv[k0];
-                double dz2 = bed_cv[sn2] - bed_cv[k0];
-                double az = (dy2 * dz1 - dy1 * dz2) * inv_area2;
-                double bz = (dx1 * dz2 - dx2 * dz1) * inv_area2;
+                REAL dz1 = bed_cv[k1] - bed_cv[k0];
+                REAL dz2 = bed_cv[sn2] - bed_cv[k0];
+                REAL az = (dy2 * dz1 - dy1 * dz2) * inv_area2;
+                REAL bz = (dx1 * dz2 - dx2 * dz1) * inv_area2;
                 if (limit_mask & 9) {
                     anuga_int b = -neighbours[k3 + 0] - 1;
-                    double h_b = stage_bv[b] - (bed_cv[k] + az * dxv0 + bz * dyv0);
+                    REAL h_b = stage_bv[b] - (bed_cv[k] + az * dxv0 + bz * dyv0);
                     if (h_b >= 1.0e-6 && (limit_mask & 1)) {
                         stage_edges |= 1;
                         dq_stage0 = stage_bv[b] - stage_cv[k];
@@ -823,14 +845,14 @@ __kernel void liban_extrapolate_edges(
                     }
                     if (h_b >= 1.0e-6 && (limit_mask & 8)) {
                         mom_edges |= 1;
-                        double f = extrapolate_velocity_second_order ? 1.0 / h_b : 1.0;
+                        REAL f = extrapolate_velocity_second_order ? 1.0 / h_b : 1.0;
                         dq_u0 = xmom_bv[b] * f - x_centroid_work[k];
                         dq_v0 = ymom_bv[b] * f - y_centroid_work[k];
                     }
                 }
                 if (limit_mask & 18) {
                     anuga_int b = -neighbours[k3 + 1] - 1;
-                    double h_b = stage_bv[b] - (bed_cv[k] + az * dxv1 + bz * dyv1);
+                    REAL h_b = stage_bv[b] - (bed_cv[k] + az * dxv1 + bz * dyv1);
                     if (h_b >= 1.0e-6 && (limit_mask & 2)) {
                         stage_edges |= 2;
                         dq_stage1 = stage_bv[b] - stage_cv[k];
@@ -838,14 +860,14 @@ __kernel void liban_extrapolate_edges(
                     }
                     if (h_b >= 1.0e-6 && (limit_mask & 16)) {
                         mom_edges |= 2;
-                        double f = extrapolate_velocity_second_order ? 1.0 / h_b : 1.0;
+                        REAL f = extrapolate_velocity_second_order ? 1.0 / h_b : 1.0;
                         dq_u1 = xmom_bv[b] * f - x_centroid_work[k];
                         dq_v1 = ymom_bv[b] * f - y_centroid_work[k];
                     }
                 }
                 if (limit_mask & 36) {
                     anuga_int b = -neighbours[k3 + 2] - 1;
-                    double h_b = stage_bv[b] - (bed_cv[k] + az * dxv2 + bz * dyv2);
+                    REAL h_b = stage_bv[b] - (bed_cv[k] + az * dxv2 + bz * dyv2);
                     if (h_b >= 1.0e-6 && (limit_mask & 4)) {
                         stage_edges |= 4;
                         dq_stage2 = stage_bv[b] - stage_cv[k];
@@ -853,7 +875,7 @@ __kernel void liban_extrapolate_edges(
                     }
                     if (h_b >= 1.0e-6 && (limit_mask & 32)) {
                         mom_edges |= 4;
-                        double f = extrapolate_velocity_second_order ? 1.0 / h_b : 1.0;
+                        REAL f = extrapolate_velocity_second_order ? 1.0 / h_b : 1.0;
                         dq_u2 = xmom_bv[b] * f - x_centroid_work[k];
                         dq_v2 = ymom_bv[b] * f - y_centroid_work[k];
                     }
@@ -861,7 +883,7 @@ __kernel void liban_extrapolate_edges(
             }
 
             // Stage
-            double beta_stage = beta_w_dry + (beta_w - beta_w_dry) * hfactor;
+            REAL beta_stage = beta_w_dry + (beta_w - beta_w_dry) * hfactor;
             if (beta_stage > 0.0) {
                 gpu_calc_edge_values_with_gradient(
                     stage_cv[k], stage_cv[k0], stage_cv[k1], stage_cv[sn2],
@@ -888,7 +910,7 @@ __kernel void liban_extrapolate_edges(
             height_ev[k3 + 2] = edge_vals[2];
 
             // X-momentum
-            double beta_xmom = beta_uh_dry + (beta_uh - beta_uh_dry) * hfactor;
+            REAL beta_xmom = beta_uh_dry + (beta_uh - beta_uh_dry) * hfactor;
             if (beta_xmom > 0.0) {
                 gpu_calc_edge_values_with_gradient(
                     x_centroid_work[k], x_centroid_work[k0], x_centroid_work[k1], x_centroid_work[sn2],
@@ -902,7 +924,7 @@ __kernel void liban_extrapolate_edges(
             xmom_ev[k3 + 2] = edge_vals[2];
 
             // Y-momentum
-            double beta_ymom = beta_vh_dry + (beta_vh - beta_vh_dry) * hfactor;
+            REAL beta_ymom = beta_vh_dry + (beta_vh - beta_vh_dry) * hfactor;
             if (beta_ymom > 0.0) {
                 gpu_calc_edge_values_with_gradient(
                     y_centroid_work[k], y_centroid_work[k0], y_centroid_work[k1], y_centroid_work[sn2],
@@ -921,10 +943,10 @@ __kernel void liban_extrapolate_edges(
             // and prevents spurious extrema where h varies sharply.
             if (n_tracers > 0) {
 #ifdef CPU_ONLY_MODE
-                double * restrict t_cv = D->tracer_centroid_values;
-                double * restrict t_ev = D->tracer_edge_values;
+                REAL * restrict t_cv = D->tracer_centroid_values;
+                REAL * restrict t_ev = D->tracer_edge_values;
 #endif
-                double beta_t = beta_tracer * hfactor;
+                REAL beta_t = beta_tracer * hfactor;
                 for (anuga_int sidx = 0; sidx < n_tracers; sidx++) {
                     anuga_int off = sidx * n;
                     if (beta_t > 0.0) {
@@ -955,16 +977,16 @@ __kernel void liban_extrapolate_edges(
             }
 
             // Compute gradient projection between centroids
-            double xn = centroid_coords[2 * kn + 0];
-            double yn = centroid_coords[2 * kn + 1];
-            double dx = xn - x;
-            double dy = yn - y;
-            double dist2 = dx * dx + dy * dy;
+            REAL xn = centroid_coords[2 * kn + 0];
+            REAL yn = centroid_coords[2 * kn + 1];
+            REAL dx = xn - x;
+            REAL dy = yn - y;
+            REAL dist2 = dx * dx + dy * dy;
 
-            double grad_dx2 = (dist2 > 0.0) ? dx / dist2 : 0.0;
-            double grad_dy2 = (dist2 > 0.0) ? dy / dist2 : 0.0;
+            REAL grad_dx2 = (dist2 > 0.0) ? dx / dist2 : 0.0;
+            REAL grad_dy2 = (dist2 > 0.0) ? dy / dist2 : 0.0;
 
-            double dqv[3], qmin, qmax, dq1;
+            REAL dqv[3], qmin, qmax, dq1;
 
             // Stage
             dq1 = stage_cv[kn] - stage_cv[k];
@@ -1009,12 +1031,12 @@ __kernel void liban_extrapolate_edges(
             // Tracers, 1D gradient toward the one internal neighbour
             if (n_tracers > 0) {
 #ifdef CPU_ONLY_MODE
-                double * restrict t_cv = D->tracer_centroid_values;
-                double * restrict t_ev = D->tracer_edge_values;
+                REAL * restrict t_cv = D->tracer_centroid_values;
+                REAL * restrict t_ev = D->tracer_edge_values;
 #endif
                 for (anuga_int sidx = 0; sidx < n_tracers; sidx++) {
                     anuga_int off = sidx * n;
-                    double tk = t_cv[off + k];
+                    REAL tk = t_cv[off + k];
                     if (beta_tracer > 0.0) {
                         dq1 = t_cv[off + kn] - tk;
                         gpu_compute_dqv_from_gradient(dq1, grad_dx2, grad_dy2,
@@ -1034,7 +1056,7 @@ __kernel void liban_extrapolate_edges(
         // Convert velocity edge values back to momentum if needed
         if (extrapolate_velocity_second_order == 1) {
             for (int i = 0; i < 3; i++) {
-                double dk = height_ev[k3 + i];
+                REAL dk = height_ev[k3 + i];
                 xmom_ev[k3 + i] *= dk;
                 ymom_ev[k3 + i] *= dk;
             }
@@ -1051,52 +1073,52 @@ __kernel void liban_extrapolate_edges(
         // geometry above and the just-written edge values re-read from this
         // thread's own stores (register/L1-resident, never a remote gather).
         if (predictor_dt != 0.0) {
-            double det_p = dxv0 * dyv1 - dxv1 * dyv0;
+            REAL det_p = dxv0 * dyv1 - dxv1 * dyv0;
             if (fabs(det_p) >= 1.0e-20) {
-                double inv_det = 1.0 / det_p;
+                REAL inv_det = 1.0 / det_p;
 
-                double w_c  = stage_cv[k];
-                double h_c  = fmax(w_c - bed_cv[k], 0.0);
-                double uh_c = xmom_cv[k];
-                double vh_c = ymom_cv[k];
+                REAL w_c  = stage_cv[k];
+                REAL h_c  = fmax(w_c - bed_cv[k], 0.0);
+                REAL uh_c = xmom_cv[k];
+                REAL vh_c = ymom_cv[k];
 
-                double inv_h_c = (h_c > minimum_allowed_height) ? 1.0 / h_c : 0.0;
-                double u_c = uh_c * inv_h_c;
-                double v_c = vh_c * inv_h_c;
+                REAL inv_h_c = (h_c > minimum_allowed_height) ? 1.0 / h_c : 0.0;
+                REAL u_c = uh_c * inv_h_c;
+                REAL v_c = vh_c * inv_h_c;
 
-                double dw0 = stage_ev[k3 + 0] - w_c;
-                double dw1 = stage_ev[k3 + 1] - w_c;
-                double wx  = inv_det * (dyv1 * dw0 - dyv0 * dw1);
-                double wy  = inv_det * (dxv0 * dw1 - dxv1 * dw0);
+                REAL dw0 = stage_ev[k3 + 0] - w_c;
+                REAL dw1 = stage_ev[k3 + 1] - w_c;
+                REAL wx  = inv_det * (dyv1 * dw0 - dyv0 * dw1);
+                REAL wy  = inv_det * (dxv0 * dw1 - dxv1 * dw0);
 
-                double dh0 = height_ev[k3 + 0] - h_c;
-                double dh1 = height_ev[k3 + 1] - h_c;
-                double hx  = inv_det * (dyv1 * dh0 - dyv0 * dh1);
-                double hy  = inv_det * (dxv0 * dh1 - dxv1 * dh0);
+                REAL dh0 = height_ev[k3 + 0] - h_c;
+                REAL dh1 = height_ev[k3 + 1] - h_c;
+                REAL hx  = inv_det * (dyv1 * dh0 - dyv0 * dh1);
+                REAL hy  = inv_det * (dxv0 * dh1 - dxv1 * dh0);
 
-                double h_e0     = height_ev[k3 + 0];
-                double h_e1     = height_ev[k3 + 1];
-                double inv_h_e0 = (h_e0 > minimum_allowed_height) ? 1.0 / h_e0 : 0.0;
-                double inv_h_e1 = (h_e1 > minimum_allowed_height) ? 1.0 / h_e1 : 0.0;
-                double u_e0 = xmom_ev[k3 + 0] * inv_h_e0;
-                double u_e1 = xmom_ev[k3 + 1] * inv_h_e1;
-                double v_e0 = ymom_ev[k3 + 0] * inv_h_e0;
-                double v_e1 = ymom_ev[k3 + 1] * inv_h_e1;
+                REAL h_e0     = height_ev[k3 + 0];
+                REAL h_e1     = height_ev[k3 + 1];
+                REAL inv_h_e0 = (h_e0 > minimum_allowed_height) ? 1.0 / h_e0 : 0.0;
+                REAL inv_h_e1 = (h_e1 > minimum_allowed_height) ? 1.0 / h_e1 : 0.0;
+                REAL u_e0 = xmom_ev[k3 + 0] * inv_h_e0;
+                REAL u_e1 = xmom_ev[k3 + 1] * inv_h_e1;
+                REAL v_e0 = ymom_ev[k3 + 0] * inv_h_e0;
+                REAL v_e1 = ymom_ev[k3 + 1] * inv_h_e1;
 
-                double du0 = u_e0 - u_c;
-                double du1 = u_e1 - u_c;
-                double dv0 = v_e0 - v_c;
-                double dv1 = v_e1 - v_c;
-                double ux  = inv_det * (dyv1 * du0 - dyv0 * du1);
-                double uy  = inv_det * (dxv0 * du1 - dxv1 * du0);
-                double vx  = inv_det * (dyv1 * dv0 - dyv0 * dv1);
-                double vy  = inv_det * (dxv0 * dv1 - dxv1 * dv0);
+                REAL du0 = u_e0 - u_c;
+                REAL du1 = u_e1 - u_c;
+                REAL dv0 = v_e0 - v_c;
+                REAL dv1 = v_e1 - v_c;
+                REAL ux  = inv_det * (dyv1 * du0 - dyv0 * du1);
+                REAL uy  = inv_det * (dxv0 * du1 - dxv1 * du0);
+                REAL vx  = inv_det * (dyv1 * dv0 - dyv0 * dv1);
+                REAL vy  = inv_det * (dxv0 * dv1 - dxv1 * dv0);
 
-                double g_h = g_pred * h_c;
-                double dw_dt  = -(u_c * hx + h_c * ux + v_c * hy + h_c * vy);
-                double duh_dt = -(2.0*u_c*h_c*ux + u_c*u_c*hx + u_c*v_c*hy
+                REAL g_h = g_pred * h_c;
+                REAL dw_dt  = -(u_c * hx + h_c * ux + v_c * hy + h_c * vy);
+                REAL duh_dt = -(2.0*u_c*h_c*ux + u_c*u_c*hx + u_c*v_c*hy
                                  + v_c*h_c*uy + u_c*h_c*vy + g_h * wx);
-                double dvh_dt = -(v_c*h_c*ux + u_c*h_c*vx + u_c*v_c*hx
+                REAL dvh_dt = -(v_c*h_c*ux + u_c*h_c*vx + u_c*v_c*hx
                                  + 2.0*v_c*h_c*vy + v_c*v_c*hy + g_h * wy);
 
                 // NOTE: bed_ev is NOT refreshed after the shift, exactly like
@@ -1107,26 +1129,26 @@ __kernel void liban_extrapolate_edges(
                 // Manning drag on the half-advanced state; see
                 // core_ader_friction_factor().  The bed gradient is
                 // grad(w) - grad(h), already in registers.
-                double zs_p = 1.0;
+                REAL zs_p = 1.0;
                 if (sloped_mannings) {
-                    double zx_p = wx - hx;               // w = z + h
-                    double zy_p = wy - hy;
+                    REAL zx_p = wx - hx;               // w = z + h
+                    REAL zy_p = wy - hy;
                     zs_p = sqrt(1.0 + zx_p * zx_p + zy_p * zy_p);
                 }
-                double eta_p = friction_cv[k];
+                REAL eta_p = friction_cv[k];
 
                 for (int i = 0; i < 3; i++) {
                     // gamma from the PRE-shift state: that is what makes the
                     // step exact on steady uniform flow.  See the derivation
                     // above core_ader_friction_factor().
-                    double fac = core_ader_friction_factor(
+                    REAL fac = core_ader_friction_factor(
                         g_pred, eta_p, zs_p, minimum_allowed_height,
                         ANUGA_SEVEN_THIRDS, height_ev[k3 + i],
                         xmom_ev[k3 + i], ymom_ev[k3 + i], predictor_dt);
 
                     stage_ev[k3 + i] += predictor_dt * dw_dt;
-                    double uh_e = xmom_ev[k3 + i] + predictor_dt * duh_dt;
-                    double vh_e = ymom_ev[k3 + i] + predictor_dt * dvh_dt;
+                    REAL uh_e = xmom_ev[k3 + i] + predictor_dt * duh_dt;
+                    REAL vh_e = ymom_ev[k3 + i] + predictor_dt * dvh_dt;
                     height_ev[k3 + i] = fmax(height_ev[k3 + i]
                                              + predictor_dt * dw_dt, 0.0);
 
@@ -1140,19 +1162,19 @@ __kernel void liban_extrapolate_edges(
 }
 
 __kernel void liban_compute_fluxes(
-    const anuga_int n, const double g, const double epsilon, const anuga_int low_froude,
+    const anuga_int n, const REAL g, const REAL epsilon, const anuga_int low_froude,
     const int reconstruct_z, const int substep_count,
-    __global double * restrict stage_cv, __global double * restrict bed_cv, __global double * restrict height_cv,
-    __global double * restrict stage_ev, __global double * restrict xmom_ev, __global double * restrict ymom_ev, __global double * restrict height_ev, __global double * restrict bed_ev,
-    __global double * restrict stage_bv, __global double * restrict xmom_bv, __global double * restrict ymom_bv,
-    __global double * restrict stage_eu, __global double * restrict xmom_eu, __global double * restrict ymom_eu,
+    __global REAL * restrict stage_cv, __global REAL * restrict bed_cv, __global REAL * restrict height_cv,
+    __global REAL * restrict stage_ev, __global REAL * restrict xmom_ev, __global REAL * restrict ymom_ev, __global REAL * restrict height_ev, __global REAL * restrict bed_ev,
+    __global REAL * restrict stage_bv, __global REAL * restrict xmom_bv, __global REAL * restrict ymom_bv,
+    __global REAL * restrict stage_eu, __global REAL * restrict xmom_eu, __global REAL * restrict ymom_eu,
     __global const anuga_int * restrict neighbours, __global const anuga_int * restrict neighbour_edges,
-    __global const anuga_geom_t * restrict normals, __global const anuga_geom_t * restrict edgelengths, __global const anuga_geom_t * restrict radii, __global const anuga_geom_t * restrict areas,
-    __global double * restrict max_speed_array, __global const anuga_int * restrict tri_full_flag, const int have_tri_full_flag,
+    __global const REAL * restrict normals, __global const REAL * restrict edgelengths, __global const REAL * restrict radii, __global const REAL * restrict areas,
+    __global REAL * restrict max_speed_array, __global const anuga_int * restrict tri_full_flag, const int have_tri_full_flag,
     const anuga_int n_riverwall_edges, const anuga_int ncol_riverwall_hp,
-    __global const anuga_int * restrict edge_flux_type, __global const anuga_int * restrict edge_river_wall_counter, __global double * restrict riverwall_elevation,
-    __global const anuga_int * restrict riverwall_rowIndex, __global double * restrict riverwall_hydraulic_properties,
-    __global double * restrict cell_timestep, __global double * restrict cell_boundary_flux)
+    __global const anuga_int * restrict edge_flux_type, __global const anuga_int * restrict edge_river_wall_counter, __global REAL * restrict riverwall_elevation,
+    __global const anuga_int * restrict riverwall_rowIndex, __global REAL * restrict riverwall_hydraulic_properties,
+    __global REAL * restrict cell_timestep, __global REAL * restrict cell_boundary_flux)
 {
     const anuga_int k = get_global_id(0);
     if (k >= n) return;
@@ -1164,13 +1186,13 @@ __kernel void liban_compute_fluxes(
     /* LiBan: passive tracers are not on the OpenCL path yet (n_tracers == 0). */
     const anuga_int n_tracers = 0;
     const anuga_int t_bl = 0;
-    __global double *t_eu = 0, *t_ev = 0, *t_bv = 0, *t_bf = 0, *t_sf = 0;
-    double local_timestep = 1.0e+100;
-    double boundary_flux_sum_substep = 0.0;
+    __global REAL *t_eu = 0, *t_ev = 0, *t_bv = 0, *t_bf = 0, *t_sf = 0;
+    REAL local_timestep = 1.0e+100;
+    REAL boundary_flux_sum_substep = 0.0;
     {
-        double edgeflux[3];
-        double ql[3], qr[3];
-        double speed_max_last = 0.0;
+        REAL edgeflux[3];
+        REAL ql[3], qr[3];
+        REAL speed_max_last = 0.0;
 
         // Zero the explicit updates for this element
         stage_eu[k] = 0.0;
@@ -1178,14 +1200,14 @@ __kernel void liban_compute_fluxes(
         ymom_eu[k] = 0.0;
         if (n_tracers > 0) {
 #ifdef CPU_ONLY_MODE
-            double * restrict t_eu = D->tracer_explicit_update;
+            REAL * restrict t_eu = D->tracer_explicit_update;
 #endif
             for (anuga_int s = 0; s < n_tracers; s++) t_eu[s * n + k] = 0.0;
         }
 
         // Get centroid values for this element
-        double hc = height_cv[k];
-        double zc = bed_cv[k];
+        REAL hc = height_cv[k];
+        REAL zc = bed_cv[k];
 
         // Loop over the 3 edges
         for (int i = 0; i < 3; i++) {
@@ -1196,19 +1218,19 @@ __kernel void liban_compute_fluxes(
             ql[0] = stage_ev[ki];
             ql[1] = xmom_ev[ki];
             ql[2] = ymom_ev[ki];
-            double hle = height_ev[ki];
-            double zl = reconstruct_z ? (ql[0] - hle) : bed_ev[ki];
+            REAL hle = height_ev[ki];
+            REAL zl = reconstruct_z ? (ql[0] - hle) : bed_ev[ki];
 
             // Edge geometry
-            double length = edgelengths[ki];
-            double n1 = normals[ki2];
-            double n2 = normals[ki2 + 1];
+            REAL length = edgelengths[ki];
+            REAL n1 = normals[ki2];
+            REAL n2 = normals[ki2 + 1];
 
             // Get neighbour info
             anuga_int neighbour = neighbours[ki];
             int is_boundary = (neighbour < 0);
 
-            double zr, hre, hc_n, zc_n;
+            REAL zr, hre, hc_n, zc_n;
 
             if (is_boundary) {
                 // Boundary edge - get values from boundary arrays
@@ -1234,11 +1256,11 @@ __kernel void liban_compute_fluxes(
             }
 
             // Compute z_half (max bed elevation at edge)
-            double z_half = fmax(zl, zr);
+            REAL z_half = fmax(zl, zr);
 
             // Check for riverwall elevation override
             int is_riverwall = 0;
-            double zwall = 0.0;
+            REAL zwall = 0.0;
             if (n_riverwall_edges > 0 && edge_flux_type != NULL &&
                 edge_river_wall_counter != NULL && riverwall_elevation != NULL &&
                 edge_flux_type[ki] == 1) {
@@ -1251,11 +1273,11 @@ __kernel void liban_compute_fluxes(
             }
 
             // Compute effective heights at the edge
-            double h_left = fmax(hle + zl - z_half, 0.0);
-            double h_right = fmax(hre + zr - z_half, 0.0);
+            REAL h_left = fmax(hle + zl - z_half, 0.0);
+            REAL h_right = fmax(hre + zr - z_half, 0.0);
 
-            double max_speed_local = 0.0;
-            double pressure_flux = 0.0;
+            REAL max_speed_local = 0.0;
+            REAL pressure_flux = 0.0;
 
             if (h_left == 0.0 && h_right == 0.0) {
                 // Both heights zero - no flux
@@ -1281,22 +1303,22 @@ __kernel void liban_compute_fluxes(
                 anuga_int hp_row = riverwall_rowIndex[rw_count - 1];
                 anuga_int ii = hp_row * ncol_riverwall_hp;
 
-                double Qfactor = riverwall_hydraulic_properties[ii];
-                double s1 = riverwall_hydraulic_properties[ii + 1];
-                double s2 = riverwall_hydraulic_properties[ii + 2];
-                double h1 = riverwall_hydraulic_properties[ii + 3];
-                double h2 = riverwall_hydraulic_properties[ii + 4];
+                REAL Qfactor = riverwall_hydraulic_properties[ii];
+                REAL s1 = riverwall_hydraulic_properties[ii + 1];
+                REAL s2 = riverwall_hydraulic_properties[ii + 2];
+                REAL h1 = riverwall_hydraulic_properties[ii + 3];
+                REAL h2 = riverwall_hydraulic_properties[ii + 4];
                 // Column 5 is Cd_through; guard for old files with only 5 columns
-                double Cd_through = (ncol_riverwall_hp > 5)
+                REAL Cd_through = (ncol_riverwall_hp > 5)
                     ? riverwall_hydraulic_properties[ii + 5]
                     : 0.0;
 
                 // Weir height above minimum bed elevation
-                double weir_height = fmax(zwall - fmin(zl, zr), 0.0);
+                REAL weir_height = fmax(zwall - fmin(zl, zr), 0.0);
 
                 // Compute depths above weir using centroid values
-                double h_left_weir = fmax(stage_cv[k] - z_half, 0.0);
-                double h_right_weir = is_boundary
+                REAL h_left_weir = fmax(stage_cv[k] - z_half, 0.0);
+                REAL h_right_weir = is_boundary
                     ? fmax(hc_n + zr - z_half, 0.0)
                     : fmax(stage_cv[neighbour] - z_half, 0.0);
 
@@ -1306,8 +1328,8 @@ __kernel void liban_compute_fluxes(
                                               s1, s2, h1, h2, &max_speed_local);
 
                 // Apply throughflow (orifice/seepage through wall body), additive
-                double stage_left  = stage_cv[k];
-                double stage_right = is_boundary
+                REAL stage_left  = stage_cv[k];
+                REAL stage_right = is_boundary
                     ? (hc_n + zr)
                     : stage_cv[neighbour];
                 gpu_adjust_edgeflux_with_throughflow(
@@ -1339,13 +1361,13 @@ __kernel void liban_compute_fluxes(
             // tracer mass conservation structural, independent of cell sizes.
             if (n_tracers > 0) {
 #ifdef CPU_ONLY_MODE
-                double * restrict t_ev = D->tracer_edge_values;
-                double * restrict t_bv = D->tracer_boundary_values;
-                double * restrict t_eu = D->tracer_explicit_update;
-                double * restrict t_bf = D->tracer_boundary_flux;
-                double * restrict t_sf = D->tracer_speed_factor;
+                REAL * restrict t_ev = D->tracer_edge_values;
+                REAL * restrict t_bv = D->tracer_boundary_values;
+                REAL * restrict t_eu = D->tracer_explicit_update;
+                REAL * restrict t_bf = D->tracer_boundary_flux;
+                REAL * restrict t_sf = D->tracer_speed_factor;
 #endif
-                const double wflux = edgeflux[0];
+                const REAL wflux = edgeflux[0];
                 const int    inflow = (wflux > 0.0);
                 /* [D-5v] the donor cell whose speed factor scales the flux;
                  * a boundary donor takes the receiving cell's. */
@@ -1353,11 +1375,11 @@ __kernel void liban_compute_fluxes(
                 /* Conservation accounting: record what crosses a DOMAIN boundary edge,
                  * on the same terms the water balance uses -- a real boundary, and this
                  * cell owned rather than a ghost. A ghost cell's copy of the edge
-                 * belongs to its owner, so counting it here would double it. */
+                 * belongs to its owner, so counting it here would REAL it. */
                 const int count_bdry = (t_bf != NULL) && is_boundary
                     && (tri_full_flag == NULL || tri_full_flag[k] == 1);
                 for (anuga_int s = 0; s < n_tracers; s++) {
-                    double c_up;
+                    REAL c_up;
                     if (inflow) {
                         c_up = is_boundary
                              ? t_bv[s * t_bl + (-neighbour - 1)]
@@ -1365,7 +1387,7 @@ __kernel void liban_compute_fluxes(
                     } else {
                         c_up = t_ev[s * 3 * n + ki];
                     }
-                    double tflux = wflux * c_up;
+                    REAL tflux = wflux * c_up;
                     if (t_sf != NULL) tflux *= t_sf[s * n + donor];
                     t_eu[s * n + k] += tflux;
                     if (count_bdry) {
@@ -1387,7 +1409,7 @@ __kernel void liban_compute_fluxes(
             }
 
             // Pressure gradient (gravity) terms
-            double pressuregrad_work = length * (-g * 0.5 * (h_left * h_left - hle * hle
+            REAL pressuregrad_work = length * (-g * 0.5 * (h_left * h_left - hle * hle
                                        - (hle + hc) * (zl - zc)) + pressure_flux);
             xmom_eu[k] -= normals[ki2] * pressuregrad_work;
             ymom_eu[k] -= normals[ki2 + 1] * pressuregrad_work;
@@ -1398,7 +1420,7 @@ __kernel void liban_compute_fluxes(
         if (substep_count == 0) {
             if (tri_full_flag == NULL || tri_full_flag[k] == 1) {
                 if (speed_max_last > epsilon) {
-                    double cell_timestep = radii[k] / speed_max_last;
+                    REAL cell_timestep = radii[k] / speed_max_last;
                     local_timestep = fmin(local_timestep, cell_timestep);
                 }
             }
@@ -1406,13 +1428,13 @@ __kernel void liban_compute_fluxes(
         }
 
         // Normalize by area
-        double inv_area = 1.0 / areas[k];
+        REAL inv_area = 1.0 / areas[k];
         stage_eu[k] *= inv_area;
         xmom_eu[k] *= inv_area;
         ymom_eu[k] *= inv_area;
         if (n_tracers > 0) {
 #ifdef CPU_ONLY_MODE
-            double * restrict t_eu = D->tracer_explicit_update;
+            REAL * restrict t_eu = D->tracer_explicit_update;
 #endif
             for (anuga_int s = 0; s < n_tracers; s++) t_eu[s * n + k] *= inv_area;
         }
@@ -1423,20 +1445,20 @@ __kernel void liban_compute_fluxes(
 }
 
 __kernel void liban_forcing_and_update(
-    const anuga_int n, const double timestep, const int apply_manning, const int do_saxpy,
-    const double a, const double b, const double g, const double minimum_allowed_height,
-    __global double * restrict stage_cv, __global double * restrict xmom_cv, __global double * restrict ymom_cv, __global double * restrict bed_cv, __global double * restrict height_cv, __global double * restrict friction_cv,
-    __global double * restrict stage_eu, __global double * restrict xmom_eu, __global double * restrict ymom_eu,
-    __global double * restrict stage_siu, __global double * restrict xmom_siu, __global double * restrict ymom_siu,
-    __global double * restrict stage_bk, __global double * restrict xmom_bk, __global double * restrict ymom_bk)
+    const anuga_int n, const REAL timestep, const int apply_manning, const int do_saxpy,
+    const REAL a, const REAL b, const REAL g, const REAL minimum_allowed_height,
+    __global REAL * restrict stage_cv, __global REAL * restrict xmom_cv, __global REAL * restrict ymom_cv, __global REAL * restrict bed_cv, __global REAL * restrict height_cv, __global REAL * restrict friction_cv,
+    __global REAL * restrict stage_eu, __global REAL * restrict xmom_eu, __global REAL * restrict ymom_eu,
+    __global REAL * restrict stage_siu, __global REAL * restrict xmom_siu, __global REAL * restrict ymom_siu,
+    __global REAL * restrict stage_bk, __global REAL * restrict xmom_bk, __global REAL * restrict ymom_bk)
 {
     const anuga_int q = get_global_id(0);
     if (q >= n) return;
     __global const anuga_int *iter = 0;   /* ANUGA's active-set list: LiBan runs every cell */
-    const double seven_thirds = ANUGA_SEVEN_THIRDS;
+    const REAL seven_thirds = ANUGA_SEVEN_THIRDS;
     /* LiBan: passive tracers are not on the OpenCL path yet (n_tracers == 0). */
     const anuga_int n_tracers = 0;
-    __global double *t_cons = 0, *t_eu = 0, *t_bk = 0;
+    __global REAL *t_cons = 0, *t_eu = 0, *t_bk = 0;
     {
         const anuga_int k = iter ? iter[q] : q;
         gpu_cell_forcing_update(k, timestep, apply_manning, do_saxpy, a, b,
@@ -1448,13 +1470,13 @@ __kernel void liban_forcing_and_update(
 
         if (n_tracers > 0) {
 #ifdef CPU_ONLY_MODE
-            double * restrict t_cons = D->tracer_conserved_values;
-            double * restrict t_eu   = D->tracer_explicit_update;
-            double * restrict t_bk   = D->tracer_backup_values;
+            REAL * restrict t_cons = D->tracer_conserved_values;
+            REAL * restrict t_eu   = D->tracer_explicit_update;
+            REAL * restrict t_bk   = D->tracer_backup_values;
 #endif
             for (anuga_int s = 0; s < n_tracers; s++) {
                 const anuga_int idx = s * n + k;
-                double m = t_cons[idx] + timestep * t_eu[idx];
+                REAL m = t_cons[idx] + timestep * t_eu[idx];
                 if (do_saxpy) m = a * m + b * t_bk[idx];
                 t_cons[idx] = m;
             }
@@ -1472,10 +1494,10 @@ __kernel void liban_forcing_and_update(
 __kernel void liban_bdry_reflective(
     const int num_edges, __global const int *boundary_indices, __global const int *vol_ids,
     __global const int *edge_ids,
-    __global const double *stage_ev, __global const double *bed_ev, __global const double *height_ev,
-    __global const double *xmom_ev, __global const double *ymom_ev, __global const double *normals,
-    __global double *stage_bv, __global double *bed_bv, __global double *height_bv,
-    __global double *xmom_bv, __global double *ymom_bv)
+    __global const REAL *stage_ev, __global const REAL *bed_ev, __global const REAL *height_ev,
+    __global const REAL *xmom_ev, __global const REAL *ymom_ev, __global const REAL *normals,
+    __global REAL *stage_bv, __global REAL *bed_bv, __global REAL *height_bv,
+    __global REAL *xmom_bv, __global REAL *ymom_bv)
 {
     const int k = get_global_id(0);
     if (k >= num_edges) return;
@@ -1485,12 +1507,12 @@ __kernel void liban_bdry_reflective(
     stage_bv[bid] = stage_ev[3 * vid + eid];
     bed_bv[bid] = bed_ev[3 * vid + eid];
     height_bv[bid] = height_ev[3 * vid + eid];
-    double n1 = normals[vid * 6 + 2 * eid];
-    double n2 = normals[vid * 6 + 2 * eid + 1];
-    double q1 = xmom_ev[3 * vid + eid];
-    double q2 = ymom_ev[3 * vid + eid];
-    double r1 = -q1 * n1 - q2 * n2;
-    double r2 = -q1 * n2 + q2 * n1;
+    REAL n1 = normals[vid * 6 + 2 * eid];
+    REAL n2 = normals[vid * 6 + 2 * eid + 1];
+    REAL q1 = xmom_ev[3 * vid + eid];
+    REAL q2 = ymom_ev[3 * vid + eid];
+    REAL r1 = -q1 * n1 - q2 * n2;
+    REAL r2 = -q1 * n2 + q2 * n1;
     xmom_bv[bid] = n1 * r1 - n2 * r2;
     ymom_bv[bid] = n2 * r1 + n1 * r2;
 }
@@ -1499,12 +1521,12 @@ __kernel void liban_bdry_reflective(
 __kernel void liban_bdry_transmissive(
     const int num_edges, const int use_centroid, __global const int *boundary_indices,
     __global const int *vol_ids, __global const int *edge_ids,
-    __global const double *stage_cv, __global const double *xmom_cv, __global const double *ymom_cv,
-    __global const double *bed_cv, __global const double *height_cv,
-    __global const double *stage_ev, __global const double *xmom_ev, __global const double *ymom_ev,
-    __global const double *bed_ev, __global const double *height_ev,
-    __global double *stage_bv, __global double *xmom_bv, __global double *ymom_bv,
-    __global double *bed_bv, __global double *height_bv)
+    __global const REAL *stage_cv, __global const REAL *xmom_cv, __global const REAL *ymom_cv,
+    __global const REAL *bed_cv, __global const REAL *height_cv,
+    __global const REAL *stage_ev, __global const REAL *xmom_ev, __global const REAL *ymom_ev,
+    __global const REAL *bed_ev, __global const REAL *height_ev,
+    __global REAL *stage_bv, __global REAL *xmom_bv, __global REAL *ymom_bv,
+    __global REAL *bed_bv, __global REAL *height_bv)
 {
     const int k = get_global_id(0);
     if (k >= num_edges) return;
@@ -1531,11 +1553,11 @@ __kernel void liban_bdry_transmissive(
 __kernel void liban_bdry_values(
     const int num_edges, __global const int *boundary_indices, __global const int *vol_ids,
     __global const int *edge_ids,
-    __global const double *stage_values, __global const double *xmom_values,
-    __global const double *ymom_values,
-    __global const double *bed_ev, __global const double *height_ev,
-    __global double *stage_bv, __global double *xmom_bv, __global double *ymom_bv,
-    __global double *bed_bv, __global double *height_bv)
+    __global const REAL *stage_values, __global const REAL *xmom_values,
+    __global const REAL *ymom_values,
+    __global const REAL *bed_ev, __global const REAL *height_ev,
+    __global REAL *stage_bv, __global REAL *xmom_bv, __global REAL *ymom_bv,
+    __global REAL *bed_bv, __global REAL *height_bv)
 {
     const int k = get_global_id(0);
     if (k >= num_edges) return;
@@ -1550,13 +1572,13 @@ __kernel void liban_bdry_values(
 }
 
 // Minimum of x[0..n) per work-group; the host (or a second pass) finishes it.
-__kernel void liban_min_reduce(const anuga_int n, __global const double *x,
-                               __global double *out, __local double *scratch)
+__kernel void liban_min_reduce(const anuga_int n, __global const REAL *x,
+                               __global REAL *out, __local REAL *scratch)
 {
     const size_t gid = get_global_id(0);
     const size_t lid = get_local_id(0);
     const size_t gsz = get_global_size(0);
-    double v = 1.0e+100;
+    REAL v = 1.0e+100;
     for (size_t i = gid; i < (size_t)n; i += gsz) v = fmin(v, x[i]);
     scratch[lid] = v;
     barrier(CLK_LOCAL_MEM_FENCE);
