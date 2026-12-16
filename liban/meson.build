@@ -3,6 +3,14 @@ py3.install_sources(
   subdir: 'liban',
 )
 py3.install_sources(
-  ['tests/__init__.py', 'tests/test_liban_shim.py'],
+  ['tests/__init__.py', 'tests/test_liban_shim.py', 'tests/test_opencl_backend.py'],
   subdir: 'liban/tests',
+)
+py3.install_sources(
+  ['_opencl/__init__.py'],
+  subdir: 'liban/_opencl',
+)
+install_data(
+  '_opencl/kernels/anuga_de.cl',
+  install_dir: py3.get_install_dir() / 'liban/_opencl/kernels',
 )

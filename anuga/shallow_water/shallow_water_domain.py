@@ -5993,6 +5993,16 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
         if self.gpu_interface is not None and getattr(self, '_gpu_all_on_gpu', False):
             self.gpu_interface.sync_boundary_values_from_device()
 
+    def _liban_get_backend(self):
+        """LiBan: build the device back end on first use (boundaries are set by then)."""
+        if self._liban_backend is None:
+            if self._liban_backend_name == 'opencl':
+                from liban._opencl import OpenCLBackend
+                self._liban_backend = OpenCLBackend(self, verbose=getattr(self, 'verbose', False))
+            else:
+                raise ValueError(f"LiBan: unknown back end {self._liban_backend_name!r}")
+        return self._liban_backend
+
     def _prepare_yield(self):
         """Make the domain's values readable before evolve() yields.
 
@@ -6005,6 +6015,11 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
         :meth:`_refresh_host_values`): a yield that nothing reads them at
         costs only the transfer.
         """
+        if getattr(self, '_liban_backend', None) is not None:
+            # LiBan: centroids back from the device, then ANUGA's host path
+            self._liban_backend.sync_from_device()
+            self.distribute_to_vertices_and_edges()
+            return
         if self.multiprocessor_mode == MULTIPROCESSOR_GPU and self.gpu_interface is not None:
             self.gpu_interface.sync_from_device()
             from .sw_domain_openmp_ext import protect_new, extrapolate_centroids_only
@@ -6720,6 +6735,11 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
         vertices and edges
         """
 
+        # LiBan: OpenCL/Metal back end runs the whole step on the device
+        if getattr(self, '_liban_backend_name', None):
+            self._liban_get_backend().evolve_one_euler_step(yieldstep, finaltime)
+            return
+
         # GPU mode: dispatch to C Euler loop (eliminates Python round-trip overhead)
         if self.multiprocessor_mode == MULTIPROCESSOR_GPU and self.gpu_interface is not None:
             self._evolve_one_euler_step_c(yieldstep, finaltime)
@@ -6752,6 +6772,11 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
         Does not assume that centroid values have been extrapolated to
         vertices and edges
         """
+
+        # LiBan: OpenCL/Metal back end runs the whole step on the device
+        if getattr(self, '_liban_backend_name', None):
+            self._liban_get_backend().evolve_one_rk2_step(yieldstep, finaltime)
+            return
 
         # GPU mode: use C RK loop (faster) or Python-orchestrated GPU loop.
         # Fall back to the Python-orchestrated loop when a Python-evaluated
@@ -8197,6 +8222,10 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
         gather/compute/scatter cycle, and there is no unbatched mode-2 culvert path).  We
         warn in that case rather than diverge silently.  See issue #192.
         """
+        if getattr(self, '_liban_backend', None) is not None and self.fractional_step_operators:
+            # LiBan phase 2: fractional-step operators run on the host; bring the
+            # centroids back first (re-uploaded before the next device step).
+            self._liban_backend.sync_from_device()
         gpu_mode = (self.multiprocessor_mode == MULTIPROCESSOR_GPU and self.gpu_interface is not None)
         gpu_culverts_active = (gpu_mode and self.gpu_culvert_manager is not None
                                and self.gpu_culvert_manager.num_culverts > 0)
@@ -8896,7 +8925,8 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
     # property: it is a *process-global* OpenMP offload setting controlled by
     # the module function ``set_gpu_offload()`` (and only possible on a GPU
     # build). On a CPU-only build, 'unified' simply runs CPU-multicore.
-    COMPUTE_MODES = ('legacy', 'unified')
+    # LiBan: 'opencl' runs the step on an OpenCL device (liban._opencl).
+    COMPUTE_MODES = ('legacy', 'unified', 'opencl')
 
     def _mode2_mpi_available(self) -> bool:
         """True if ``sw_domain_gpu_ext`` was built with real C MPI support.
@@ -9009,6 +9039,18 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
 
         self.requested_compute_mode = requested
         self.compute_mode = mode
+
+        # LiBan: GPU back ends drive the step themselves; everything else
+        # (yields, operators, output) stays on ANUGA's legacy host path.
+        self._liban_backend = None
+        self._liban_backend_name = None
+        if mode == 'opencl':
+            self.multiprocessor_mode = MULTIPROCESSOR_OPENMP
+            self.use_c_rk_loop = False
+            self._liban_backend_name = mode
+            if verbose:
+                print(f"Compute mode: {mode!r} (LiBan back end, built at the first step)")
+            return
 
         if mode == 'legacy':
             self.multiprocessor_mode = MULTIPROCESSOR_OPENMP
