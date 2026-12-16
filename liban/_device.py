@@ -10,8 +10,12 @@ bookkeeping, and the euler/rk2 step sequence. A subclass supplies the device:
     _buf(host, rw) / _zeros(n, dtype) device buffers
     _write(buf, host) / _read(buf, out) / _finish()
     _run(kernel_name, n, *args)       launch over n items, args in kernel order
-    _min_dt()                         minimum of cell_dt, as a Python float
+    _reduce(kernel, src, dst)         launch liban_min_reduce / liban_sum_reduce
+                                      over n into REDUCE_GROUPS partials
     _idx(a), idx_dtype                connectivity index type the kernels use
+
+Fractional-step operators (rain, inlets, culverts) are applied by
+``apply_fractional_steps`` through ``liban._operators.OperatorRunner``.
 
 Copyright 2026 PierreD. Apache License 2.0 (see NOTICE).
 """
@@ -49,6 +53,13 @@ class DeviceBackend:
             print(f"{self.LABEL}: {self.device_label}, "
                   f"{self.precision}, {self.n} triangles, {self.nb} boundary edges"
                   + (f", datum Z0={self.Z0:.3f} O=({self.Ox:.1f},{self.Oy:.1f})" if self.single else ""))
+
+    def apply_fractional_steps(self):
+        """Run the domain's fractional-step operators (see liban/_operators.py)."""
+        if getattr(self, "_ops", None) is None:
+            from liban._operators import OperatorRunner
+            self._ops = OperatorRunner(self)
+        self._ops.apply()
 
     def _idx(self, a):
         return np.ascontiguousarray(a, dtype=self.idx_dtype).ravel()
@@ -151,6 +162,12 @@ class DeviceBackend:
             self.rw_elev = self.rw_hp = self._zeros(1)
         self.partial = self._zeros(REDUCE_GROUPS)
         self.partial_host = np.empty(REDUCE_GROUPS, dtype=self.real)
+        # Boundary flux per substep, for ANUGA's boundary_flux_integral_operator.
+        self.bpart = [self._zeros(REDUCE_GROUPS), self._zeros(REDUCE_GROUPS)]
+        self.bpart_host = np.empty(REDUCE_GROUPS, dtype=self.real)
+        bfo = getattr(d, "boundary_flux_integral", None)
+        self._bflux_op = bfo if bfo is not None and bfo in d.fractional_step_operators else None
+        self._bflux_pending = None
         self.global_size = ((n + LOCAL_SIZE - 1) // LOCAL_SIZE) * LOCAL_SIZE
 
     def _init_boundaries(self):
@@ -225,6 +242,11 @@ class DeviceBackend:
 
     def sync_from_device(self):
         """Device centroid values -> host quantities (yields, host operators)."""
+        if self.host_dirty:
+            # The host copy is already the newer one (synced, maybe changed by
+            # an operator, and the device has not stepped since): keep it.
+            return
+        self._settle_bflux()
         q = self.domain.quantities
         for buf, name in ((self.stage_cv, "stage"), (self.xmom_cv, "xmomentum"),
                           (self.ymom_cv, "ymomentum"), (self.height_cv, "height")):
@@ -303,6 +325,36 @@ class DeviceBackend:
                   self.n_rw, self.ncol_rw, self.edge_flux_type, self.edge_rw_counter, self.rw_elev,
                   self.rw_row, self.rw_hp, self.cell_dt, self.cell_bflux)
 
+    def _min_dt(self):
+        """Minimum cell time step; also brings back this step's boundary flux."""
+        self._reduce("liban_min_reduce", self.cell_dt, self.partial)
+        if self._bflux_op is not None:
+            self._reduce("liban_sum_reduce", self.cell_bflux, self.bpart[0])
+        self._read(self.partial, self.partial_host)
+        if self._bflux_op is not None:
+            self._read(self.bpart[0], self.bpart_host)
+            bfs = self.domain.boundary_flux_sum
+            bfs[0] = float(np.sum(self.bpart_host, dtype=np.float64))
+            bfs[1:] = 0.0
+        self._settle_bflux()
+        return float(self.partial_host.min())
+
+    def _second_substep_bflux(self, timestep):
+        """RK2: the second substep's boundary flux is summed on the device now
+        and read at the next wait for the GPU (no extra wait); its share of the
+        integral is added then, so the integral is exact at every sync."""
+        if self._bflux_op is not None:
+            self._reduce("liban_sum_reduce", self.cell_bflux, self.bpart[1])
+            self._bflux_pending = 0.5 * timestep
+
+    def _settle_bflux(self):
+        if self._bflux_pending is None:
+            return
+        w, self._bflux_pending = self._bflux_pending, None
+        self._read(self.bpart[1], self.bpart_host)
+        self._bflux_op.boundary_flux_integral = (
+            self._bflux_op.boundary_flux_integral + w * float(np.sum(self.bpart_host, dtype=np.float64)))
+
     def _update(self, timestep, do_saxpy):
         d = self.domain
         R = self.real
@@ -364,6 +416,7 @@ class DeviceBackend:
         self._extrapolate()
         self._boundaries()
         self._fluxes(1)
+        self._second_substep_bflux(timestep)
         self._update(timestep, 1)
         d.timestep = timestep
 

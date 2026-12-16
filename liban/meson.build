@@ -1,10 +1,10 @@
 py3.install_sources(
-  ['__init__.py', 'backends.py', '_device.py'],
+  ['__init__.py', 'backends.py', '_device.py', '_operators.py'],
   subdir: 'liban',
 )
 py3.install_sources(
   ['tests/__init__.py', 'tests/test_liban_shim.py', 'tests/test_opencl_backend.py',
-   'tests/test_metal_backend.py'],
+   'tests/test_metal_backend.py', 'tests/test_operators.py'],
   subdir: 'liban/tests',
 )
 py3.install_sources(

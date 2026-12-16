@@ -8225,10 +8225,12 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
         gather/compute/scatter cycle, and there is no unbatched mode-2 culvert path).  We
         warn in that case rather than diverge silently.  See issue #192.
         """
-        if getattr(self, '_liban_backend', None) is not None and self.fractional_step_operators:
-            # LiBan phase 2: fractional-step operators run on the host; bring the
-            # centroids back first (re-uploaded before the next device step).
-            self._liban_backend.sync_from_device()
+        if getattr(self, '_liban_backend', None) is not None:
+            # LiBan: rain runs on the device; inlets and culverts run here on
+            # just their cells; anything else on a full copy (liban/_operators.py).
+            if self.fractional_step_operators:
+                self._liban_backend.apply_fractional_steps()
+            return
         gpu_mode = (self.multiprocessor_mode == MULTIPROCESSOR_GPU and self.gpu_interface is not None)
         gpu_culverts_active = (gpu_mode and self.gpu_culvert_manager is not None
                                and self.gpu_culvert_manager.num_culverts > 0)

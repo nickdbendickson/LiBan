@@ -615,6 +615,13 @@ static inline void gpu_cell_forcing_update(
     xmom_siu[k] = 0.0f;
     ymom_siu[k] = 0.0f;
 
+    /* LiBan: legacy's fix_negative_cells, before the RK2 average */
+    if (stage_new - bed_cv[k] < 0.0f) {
+        stage_new = bed_cv[k];
+        xmom_new = 0.0f;
+        ymom_new = 0.0f;
+    }
+
     if (do_saxpy) {
         stage_new = a * stage_new + b * stage_bk[k];
         xmom_new  = a * xmom_new  + b * xmom_bk[k];
@@ -1898,8 +1905,114 @@ kernel void liban_bdry_values(
 }
 
 
-// Minimum of x[0..n) per threadgroup of LIBAN_REDUCE_LOCAL threads; the host
-// finishes it over the groups.
+// ---------------------------------------------------------------------------
+// Fractional-step operators (phase 5)
+// ---------------------------------------------------------------------------
+
+// Rate_operator: rain or extraction on a set of cells, the per-cell arithmetic
+// of ANUGA's gpu_rate_operator_apply / gpu_rate_operator_apply_array. The rate
+// is one scalar, or per cell from a full-domain array. A negative rate removes
+// at most the water there and scales the momentum with the depth. influx[k]
+// (the volume added at cell k) is written only when the host needs it.
+struct liban_rate_operator_params {
+    int num_indices;
+    REAL ft;
+    REAL rate_scalar;
+    int have_array;
+    int want_influx;
+};
+kernel void liban_rate_operator(
+    constant liban_rate_operator_params& _p LIBAN_ATTR(buffer(0)),
+    device const int *_b_indices LIBAN_ATTR(buffer(1)),
+    device const REAL *_b_rate_array LIBAN_ATTR(buffer(2)),
+    device const REAL *_b_areas LIBAN_ATTR(buffer(3)),
+    device REAL *_b_stage_cv LIBAN_ATTR(buffer(4)),
+    device REAL *_b_xmom_cv LIBAN_ATTR(buffer(5)),
+    device REAL *_b_ymom_cv LIBAN_ATTR(buffer(6)),
+    device const REAL *_b_bed_cv LIBAN_ATTR(buffer(7)),
+    device REAL *_b_influx LIBAN_ATTR(buffer(8)),
+    uint _gid LIBAN_ATTR(thread_position_in_grid))
+{
+    const int num_indices = _p.num_indices;
+    const REAL ft = _p.ft;
+    const REAL rate_scalar = _p.rate_scalar;
+    const int have_array = _p.have_array;
+    const int want_influx = _p.want_influx;
+    device const int * indices = _b_indices;
+    device const REAL * rate_array = _b_rate_array;
+    device const REAL * areas = _b_areas;
+    device REAL * stage_cv = _b_stage_cv;
+    device REAL * xmom_cv = _b_xmom_cv;
+    device REAL * ymom_cv = _b_ymom_cv;
+    device const REAL * bed_cv = _b_bed_cv;
+    device REAL * influx = _b_influx;
+
+    const int k = _gid;
+    if (k >= num_indices) return;
+    int i = indices[k];
+    REAL rate = have_array ? rate_array[i] : rate_scalar;
+    REAL local_rate = ft * rate;
+    if (rate >= 0.0f) {
+        stage_cv[i] += local_rate;
+        if (want_influx) influx[k] = local_rate * areas[k];
+    } else {
+        REAL height = stage_cv[i] - bed_cv[i];
+        REAL actual_rate = (local_rate > -height) ? local_rate : -height;
+        REAL scale_factor = (actual_rate < 0.0f) ? (actual_rate + height) / (height + 1.0e-10f) : 1.0f;
+        stage_cv[i] += actual_rate;
+        xmom_cv[i] *= scale_factor;
+        ymom_cv[i] *= scale_factor;
+        if (want_influx) influx[k] = actual_rate * areas[k];
+    }
+}
+
+
+// The cells a host-side operator touches: out[j] = src[idx[j]] ...
+struct liban_gather_params {
+    int m;
+};
+kernel void liban_gather(
+    constant liban_gather_params& _p LIBAN_ATTR(buffer(0)),
+    device const int *_b_idx LIBAN_ATTR(buffer(1)),
+    device const REAL *_b_src LIBAN_ATTR(buffer(2)),
+    device REAL *_b_out LIBAN_ATTR(buffer(3)),
+    uint _gid LIBAN_ATTR(thread_position_in_grid))
+{
+    const int m = _p.m;
+    device const int * idx = _b_idx;
+    device const REAL * src = _b_src;
+    device REAL * out = _b_out;
+
+    const int j = _gid;
+    if (j >= m) return;
+    out[j] = src[idx[j]];
+}
+
+
+// ... and back: dst[idx[j]] = vals[j].
+struct liban_scatter_params {
+    int m;
+};
+kernel void liban_scatter(
+    constant liban_scatter_params& _p LIBAN_ATTR(buffer(0)),
+    device const int *_b_idx LIBAN_ATTR(buffer(1)),
+    device const REAL *_b_vals LIBAN_ATTR(buffer(2)),
+    device REAL *_b_dst LIBAN_ATTR(buffer(3)),
+    uint _gid LIBAN_ATTR(thread_position_in_grid))
+{
+    const int m = _p.m;
+    device const int * idx = _b_idx;
+    device const REAL * vals = _b_vals;
+    device REAL * dst = _b_dst;
+
+    const int j = _gid;
+    if (j >= m) return;
+    dst[idx[j]] = vals[j];
+}
+
+
+// Minimum (and sum) of x[0..n) per threadgroup of LIBAN_REDUCE_LOCAL threads;
+// the host finishes them over the groups.
 #define LIBAN_REDUCE_LOCAL 64
 struct liban_min_reduce_params { anuga_int n; };
 #ifndef LIBAN_METAL_CPU_EMU
@@ -1919,6 +2032,28 @@ kernel void liban_min_reduce(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = LIBAN_REDUCE_LOCAL / 2; s > 0; s >>= 1) {
         if (lid < s) scratch[lid] = fmin(scratch[lid], scratch[lid + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lid == 0) out[group] = scratch[0];
+}
+
+struct liban_sum_reduce_params { anuga_int n; };
+kernel void liban_sum_reduce(
+    constant liban_sum_reduce_params& _p [[buffer(0)]],
+    device const REAL *x [[buffer(1)]],
+    device REAL *out [[buffer(2)]],
+    uint gid [[thread_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]],
+    uint gsz [[threads_per_grid]])
+{
+    threadgroup REAL scratch[LIBAN_REDUCE_LOCAL];
+    REAL v = 0.0f;
+    for (uint i = gid; i < (uint)_p.n; i += gsz) v += x[i];
+    scratch[lid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = LIBAN_REDUCE_LOCAL / 2; s > 0; s >>= 1) {
+        if (lid < s) scratch[lid] = scratch[lid] + scratch[lid + s];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (lid == 0) out[group] = scratch[0];
@@ -1946,5 +2081,14 @@ extern "C" void emu_liban_bdry_transmissive(const void *p, void **b, uint n) {
 }
 extern "C" void emu_liban_bdry_values(const void *p, void **b, uint n) {
     for (uint i = 0; i < n; i++) liban_bdry_values(*(const liban_bdry_values_params *)p, (device const int *)b[0], (device const int *)b[1], (device const int *)b[2], (device const REAL *)b[3], (device const REAL *)b[4], (device const REAL *)b[5], (device const REAL *)b[6], (device const REAL *)b[7], (device REAL *)b[8], (device REAL *)b[9], (device REAL *)b[10], (device REAL *)b[11], (device REAL *)b[12], i);
+}
+extern "C" void emu_liban_rate_operator(const void *p, void **b, uint n) {
+    for (uint i = 0; i < n; i++) liban_rate_operator(*(const liban_rate_operator_params *)p, (device const int *)b[0], (device const REAL *)b[1], (device const REAL *)b[2], (device REAL *)b[3], (device REAL *)b[4], (device REAL *)b[5], (device const REAL *)b[6], (device REAL *)b[7], i);
+}
+extern "C" void emu_liban_gather(const void *p, void **b, uint n) {
+    for (uint i = 0; i < n; i++) liban_gather(*(const liban_gather_params *)p, (device const int *)b[0], (device const REAL *)b[1], (device REAL *)b[2], i);
+}
+extern "C" void emu_liban_scatter(const void *p, void **b, uint n) {
+    for (uint i = 0; i < n; i++) liban_scatter(*(const liban_scatter_params *)p, (device const int *)b[0], (device const REAL *)b[1], (device REAL *)b[2], i);
 }
 #endif
