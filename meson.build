@@ -308,6 +308,8 @@ endif
 
 # Add subdirectories which contains python sources
 subdir('anuga')
+# LiBan: thin package over anuga (version, back-end registry)
+subdir('liban')
 
 
 

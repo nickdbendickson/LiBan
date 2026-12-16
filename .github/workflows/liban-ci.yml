@@ -1,0 +1,45 @@
+name: LiBan CI
+
+# Per-PR check for the LiBan fork: build from source with pip (meson-python)
+# and run ANUGA's fast tests plus LiBan's own tests, on Linux and Apple Silicon.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: OpenMP on macOS
+        if: runner.os == 'macOS'
+        run: brew install libomp
+      - name: Build tools and runtime deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install meson-python meson ninja Cython pybind11 numpy \
+            dill matplotlib netCDF4 scipy meshpy pyproj xarray pytest
+      - name: Build and install LiBan
+        run: python -m pip install --no-build-isolation -v .
+      - name: LiBan tests
+        working-directory: ${{ runner.temp }}
+        run: python -m pytest --pyargs liban -q -p no:cacheprovider
+      - name: ANUGA fast tests
+        working-directory: ${{ runner.temp }}
+        run: python -m pytest --pyargs anuga -m "not slow" -q -p no:cacheprovider
