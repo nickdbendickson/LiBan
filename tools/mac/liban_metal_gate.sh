@@ -5,9 +5,11 @@
 # tools/liban_metal_gate.py. Usage (any args are passed to the gate script):
 #   curl -fsSL https://raw.githubusercontent.com/nickdbendickson/LiBan/<branch>/tools/mac/liban_metal_gate.sh | bash
 #   LIBAN_BRANCH=main bash liban_metal_gate.sh 200000 400 120
-# LIBAN_GATE=dam runs tools/liban_dam_gate.py instead (real dam deck: give the
-# deck folder or its .zip as the first argument), e.g.
-#   curl -fsSL <url> | LIBAN_GATE=dam bash -s -- ~/Downloads/liban_absaraka_deck.zip
+# LIBAN_GATE=dam runs tools/liban_dam_gate.py instead on a real dam deck. The
+# deck is found before the build: a deck folder or .zip given as the first
+# argument, else LIBAN_DECK_URL (downloaded with curl), else the newest
+# liban_*deck*.zip in ~/Downloads, ~/Desktop or ~/Documents. E.g.
+#   curl -fsSL <url> | LIBAN_GATE=dam bash -s -- --modes legacy,metal
 # Writes only under ~/liban_phase4 and the conda env liban_gpu.
 set -eo pipefail
 BRANCH="${LIBAN_BRANCH:-claude/project-thread-swdkj2}"
@@ -16,6 +18,35 @@ BASE="$HOME/liban_phase4"
 ENVNAME="liban_gpu"
 mkdir -p "$BASE"
 cd "$BASE"
+
+DECK=""
+if [ "${LIBAN_GATE:-metal}" = "dam" ]; then
+  if [ -n "$1" ] && [ "${1#-}" = "$1" ]; then
+    DECK="$1"; shift
+  elif [ -n "$LIBAN_DECK_URL" ]; then
+    echo "Downloading the deck from LIBAN_DECK_URL"
+    curl -fL --retry 3 -o "$BASE/deck_download.zip" "$LIBAN_DECK_URL"
+    DECK="$BASE/deck_download.zip"
+  else
+    DECK="$(ls -t "$HOME"/Downloads/liban_*deck*.zip "$HOME"/Desktop/liban_*deck*.zip \
+            "$HOME"/Documents/liban_*deck*.zip 2>/dev/null | head -n 1 || true)"
+  fi
+  if [ -z "$DECK" ] || [ ! -e "$DECK" ]; then
+    echo "No dam deck found (looked for liban_*deck*.zip in Downloads, Desktop, Documents)."
+    echo "Save liban_absaraka_deck.zip from the thread there, or pass its path first."
+    exit 1
+  fi
+  echo "Deck: $DECK"
+  case "$DECK" in
+    *.zip)
+      rm -rf "$BASE/deck"
+      mkdir -p "$BASE/deck"
+      unzip -q -j -o "$DECK" -d "$BASE/deck"
+      DECK="$BASE/deck"
+      ;;
+  esac
+  ls "$DECK"/*.dem >/dev/null 2>&1 || { echo "No .dem file in $DECK"; exit 1; }
+fi
 
 CONDA_SH=""
 for c in "$HOME/miniconda3/etc/profile.d/conda.sh" "$HOME/miniforge3/etc/profile.d/conda.sh" \
@@ -72,17 +103,6 @@ python -m pip install -q --no-build-isolation .
 cd "$BASE"
 echo
 if [ "${LIBAN_GATE:-metal}" = "dam" ]; then
-  DECK="$1"
-  [ -n "$DECK" ] || { echo "Give the deck folder or .zip as the first argument."; exit 1; }
-  shift
-  case "$DECK" in
-    *.zip)
-      rm -rf "$BASE/deck"
-      mkdir -p "$BASE/deck"
-      unzip -q -j -o "$DECK" -d "$BASE/deck"
-      DECK="$BASE/deck"
-      ;;
-  esac
   python "$BASE/LiBan/tools/liban_dam_gate.py" "$DECK" --progress "$@"
 else
   python "$BASE/LiBan/tools/liban_metal_gate.py" "$@"
