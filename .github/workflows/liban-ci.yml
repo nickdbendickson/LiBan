@@ -35,6 +35,17 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install meson-python meson ninja Cython pybind11 numpy \
             dill matplotlib netCDF4 scipy meshpy pyproj xarray pytest pyopencl pocl-binary-distribution
+          if [ "$RUNNER_OS" = macOS ]; then python -m pip install pyobjc-framework-Metal; fi
+      - name: Generated OpenCL and Metal kernels are up to date
+        run: python tools/gen_liban_opencl.py --check
+      - name: Metal kernels compile with Apple's offline compiler
+        if: runner.os == 'macOS'
+        run: |
+          if xcrun -sdk macosx -f metal >/dev/null 2>&1; then
+            xcrun -sdk macosx metal -std=metal3.0 -c liban/_metal/kernels/anuga_de.metal -o "$RUNNER_TEMP/anuga_de.air"
+          else
+            echo "::notice::Metal toolchain not installed on this runner; skipping the offline compile"
+          fi
       - name: Build and install LiBan
         run: python -m pip install --no-build-isolation -v .
       - name: LiBan tests

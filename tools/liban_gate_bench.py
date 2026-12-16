@@ -5,12 +5,19 @@ phase 3 (--single): OpenCL fp32 with the local datum vs OpenCL fp64 -- pass =
   max depth diff <= 1 cm and volume within 0.5%. On a device that promotes fp32
   to double (e.g. PoCL CPU) this is optimistic; the authoritative fp32 gate is
   Metal in phase 4.
-Run: python tools/liban_gate_bench.py [triangles] [zoffset_m] [sim_s] [--single]
+phase 4 (--metal): Metal fp32 with the local datum vs ANUGA legacy fp64 -- pass =
+  max depth diff <= 1 cm and volume within 0.5%. Runs on the Apple GPU, or with
+  LIBAN_METAL_DEVICE=cpu-emulation on the CPU (kernel check only, not speed).
+Run: python tools/liban_gate_bench.py [triangles] [zoffset_m] [sim_s] [--single|--metal]
 """
-import sys, time, numpy as np, anuga
+import sys
+import time
+import numpy as np
+import anuga
 from liban import _opencl
 
 SINGLE = "--single" in sys.argv
+METAL = "--metal" in sys.argv
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
 TRI = int(args[0]) if len(args) > 0 else 200000
 ZOFF = float(args[1]) if len(args) > 1 else 400.0
@@ -45,6 +52,9 @@ def run(mode, precision=None):
     d.set_compute_mode(mode)
     if mode == "opencl" and precision is not None:
         d._liban_backend = _opencl.attach(d, precision=precision, verbose=True)
+    if mode == "metal":
+        from liban import _metal
+        d._liban_backend = _metal.attach(d, verbose=True)
     snaps, t0 = [], time.perf_counter()
     for _ in d.evolve(yieldstep=SIM / 4.0, finaltime=SIM):
         q = d.quantities
@@ -54,7 +64,12 @@ def run(mode, precision=None):
     return snaps, time.perf_counter() - t0, d.number_of_triangles
 
 
-if SINGLE:
+if METAL:
+    ref, t_ref, n = run("legacy")
+    cmp, t_cmp, _ = run("metal")
+    reflabel, cmplabel = "legacy-fp64", "metal-fp32"
+    depth_gate, vol_gate = 1e-2, 5e-3
+elif SINGLE:
     ref, t_ref, n = run("opencl", "double")
     cmp, t_cmp, _ = run("opencl", "single")
     reflabel, cmplabel = "opencl-fp64", "opencl-fp32"
