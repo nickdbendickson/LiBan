@@ -4,8 +4,9 @@ LiBan is a fork of [ANUGA](https://github.com/anuga-community/anuga_core) 4.2.0 
 GPU back ends for Apple Metal and OpenCL (Intel Arc, AMD Radeon, and any OpenCL CPU driver).
 It keeps ANUGA's Python API so existing ANUGA scripts can run on it.
 
-Status: phases 1-4 built. OpenCL (fp64 or fp32) and Metal (fp32) run the whole DE step on the GPU;
-operators (culverts, inlets, rate) still run on the host.
+Status: phases 1-5 built. OpenCL (fp64 or fp32) and Metal (fp32) run the whole DE step on the GPU.
+Rain and extraction (`Rate_operator`) run on the GPU; inlets and culverts run ANUGA's own code on
+just their cells; other operators fall back to a full copy of the mesh (`liban/_operators.py`).
 
 ## Plan
 
@@ -18,7 +19,8 @@ operators (culverts, inlets, rate) still run on the host.
    through Apple's OpenCL driver (M2 Pro: 0.22 mm vs ANUGA fp64, 2.88x faster). Step 2: native
    Metal, generated from the same sliced ANUGA loop bodies (`liban/_metal`, pyobjc). Mac gate:
    `tools/mac/liban_metal_gate.sh`.
-5. Culvert, inlet and rate operators on the device.
+5. Culvert, inlet and rate operators on the device: rate as a GPU kernel, inlets and structures on
+   their footprint cells only, ANUGA's boundary-flux integral fed from the device.
 6. Real-dam checks against ANUGA CPU.
 
 Select a back end with `domain.set_compute_mode('opencl')` or `domain.set_compute_mode('metal')`.

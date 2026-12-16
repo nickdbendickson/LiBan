@@ -284,15 +284,20 @@ class MetalBackend(DeviceBackend):
         params, bufs = self._pack(args)
         self.rt.dispatch(name, int(n), params, bufs)
 
-    def _min_dt(self):
+    def _reduce(self, kernel, src, dst):
         if self.rt.emulated:
-            return float(self.cell_dt.arr[:self.n].min())
+            # No threadgroups on the CPU: finish it here (group 0 holds it all).
+            self.rt.flush()
+            x = src.arr[:self.n]
+            if kernel == "liban_min_reduce":
+                dst.arr[:] = np.inf
+                dst.arr[0] = x.min()
+            else:
+                dst.arr[:] = 0.0
+                dst.arr[0] = x.sum(dtype=np.float32)
+            return
         params, _ = self._pack((np.int32(self.n),))
-        self.rt.dispatch_groups("liban_min_reduce", REDUCE_GROUPS, LOCAL_SIZE, params,
-                                [self.cell_dt, self.partial])
-        self.rt.flush()
-        return float(self.partial.arr.min())
-
+        self.rt.dispatch_groups(kernel, REDUCE_GROUPS, LOCAL_SIZE, params, [src, dst])
 
 def attach(domain, device=None, precision=None, verbose=False):
     """Build the Metal back end for a domain whose boundaries are set."""

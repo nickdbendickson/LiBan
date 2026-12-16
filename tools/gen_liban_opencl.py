@@ -83,6 +83,22 @@ def generate_parts():
     ader = function_text(core, r"static inline double core_ader_friction_factor\(", "core_ader_friction_factor")
     cell_upd = function_text(core, r"static inline void gpu_cell_forcing_update\(", "gpu_cell_forcing_update")
     cell_upd = cell_upd.replace("double * restrict ", "__global double * restrict ")
+    # ANUGA legacy's update_conserved_quantities clamps negative-depth cells
+    # (stage = bed, momentum 0) after every update, before the RK2 average
+    # (_openmp_fix_negative_cells). The fused unified loop leaves that to the
+    # next step's protect, which is the same thing unless an operator runs in
+    # between: rain on a cell left below its bed is then lost to the clamp.
+    # LiBan clamps here, as legacy does (serial: every cell is a full cell).
+    anchor = "    if (do_saxpy) {"
+    if cell_upd.count(anchor) != 1:
+        sys.exit("gen_liban_opencl: RK2 average not found in gpu_cell_forcing_update; update the generator")
+    cell_upd = cell_upd.replace(anchor, (
+        "    /* LiBan: legacy's fix_negative_cells, before the RK2 average */\n"
+        "    if (stage_new - bed_cv[k] < 0.0) {\n"
+        "        stage_new = bed_cv[k];\n"
+        "        xmom_new = 0.0;\n"
+        "        ymom_new = 0.0;\n"
+        "    }\n\n") + anchor)
 
     prep = loop_body(function_body(core, r"double core_prepare_step_on\(", "core_prepare_step_on"),
                      r"for \(anuga_int q = 0; q < loop_n; q\+\+\) \{", "prepare loop")
@@ -357,6 +373,60 @@ __kernel void liban_bdry_values(
     bed_bv[bid] = bed_ev[3 * vid + eid];
     height_bv[bid] = height_ev[3 * vid + eid];
 }
+
+// ---------------------------------------------------------------------------
+// Fractional-step operators (phase 5)
+// ---------------------------------------------------------------------------
+
+// Rate_operator: rain or extraction on a set of cells, the per-cell arithmetic
+// of ANUGA's gpu_rate_operator_apply / gpu_rate_operator_apply_array. The rate
+// is one scalar, or per cell from a full-domain array. A negative rate removes
+// at most the water there and scales the momentum with the depth. influx[k]
+// (the volume added at cell k) is written only when the host needs it.
+__kernel void liban_rate_operator(
+    const int num_indices, const double ft, const double rate_scalar,
+    const int have_array, const int want_influx,
+    __global const int *indices, __global const double *rate_array,
+    __global const double *areas,
+    __global double *stage_cv, __global double *xmom_cv, __global double *ymom_cv,
+    __global const double *bed_cv, __global double *influx)
+{
+    const int k = get_global_id(0);
+    if (k >= num_indices) return;
+    int i = indices[k];
+    double rate = have_array ? rate_array[i] : rate_scalar;
+    double local_rate = ft * rate;
+    if (rate >= 0.0) {
+        stage_cv[i] += local_rate;
+        if (want_influx) influx[k] = local_rate * areas[k];
+    } else {
+        double height = stage_cv[i] - bed_cv[i];
+        double actual_rate = (local_rate > -height) ? local_rate : -height;
+        double scale_factor = (actual_rate < 0.0) ? (actual_rate + height) / (height + 1.0e-10) : 1.0;
+        stage_cv[i] += actual_rate;
+        xmom_cv[i] *= scale_factor;
+        ymom_cv[i] *= scale_factor;
+        if (want_influx) influx[k] = actual_rate * areas[k];
+    }
+}
+
+// The cells a host-side operator touches: out[j] = src[idx[j]] ...
+__kernel void liban_gather(const int m, __global const int *idx,
+                           __global const double *src, __global double *out)
+{
+    const int j = get_global_id(0);
+    if (j >= m) return;
+    out[j] = src[idx[j]];
+}
+
+// ... and back: dst[idx[j]] = vals[j].
+__kernel void liban_scatter(const int m, __global const int *idx,
+                            __global const double *vals, __global double *dst)
+{
+    const int j = get_global_id(0);
+    if (j >= m) return;
+    dst[idx[j]] = vals[j];
+}
 """
 
 REDUCE_CL = r"""
@@ -373,6 +443,24 @@ __kernel void liban_min_reduce(const anuga_int n, __global const double *x,
     barrier(CLK_LOCAL_MEM_FENCE);
     for (size_t s = get_local_size(0) / 2; s > 0; s >>= 1) {
         if (lid < s) scratch[lid] = fmin(scratch[lid], scratch[lid + s]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) out[get_group_id(0)] = scratch[0];
+}
+
+// Sum of x[0..n) per work-group (the boundary flux of a substep).
+__kernel void liban_sum_reduce(const anuga_int n, __global const double *x,
+                               __global double *out, __local double *scratch)
+{
+    const size_t gid = get_global_id(0);
+    const size_t lid = get_local_id(0);
+    const size_t gsz = get_global_size(0);
+    double v = 0.0;
+    for (size_t i = gid; i < (size_t)n; i += gsz) v += x[i];
+    scratch[lid] = v;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (size_t s = get_local_size(0) / 2; s > 0; s >>= 1) {
+        if (lid < s) scratch[lid] = scratch[lid] + scratch[lid + s];
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     if (lid == 0) out[get_group_id(0)] = scratch[0];
@@ -453,8 +541,8 @@ static inline REAL _liban_pow(REAL a, REAL b) { return pow(a, b); }
 """
 
 REDUCE_METAL = r"""
-// Minimum of x[0..n) per threadgroup of LIBAN_REDUCE_LOCAL threads; the host
-// finishes it over the groups.
+// Minimum (and sum) of x[0..n) per threadgroup of LIBAN_REDUCE_LOCAL threads;
+// the host finishes them over the groups.
 #define LIBAN_REDUCE_LOCAL 64
 struct liban_min_reduce_params { anuga_int n; };
 #ifndef LIBAN_METAL_CPU_EMU
@@ -474,6 +562,28 @@ kernel void liban_min_reduce(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = LIBAN_REDUCE_LOCAL / 2; s > 0; s >>= 1) {
         if (lid < s) scratch[lid] = fmin(scratch[lid], scratch[lid + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lid == 0) out[group] = scratch[0];
+}
+
+struct liban_sum_reduce_params { anuga_int n; };
+kernel void liban_sum_reduce(
+    constant liban_sum_reduce_params& _p [[buffer(0)]],
+    device const REAL *x [[buffer(1)]],
+    device REAL *out [[buffer(2)]],
+    uint gid [[thread_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]],
+    uint gsz [[threads_per_grid]])
+{
+    threadgroup REAL scratch[LIBAN_REDUCE_LOCAL];
+    REAL v = 0.0f;
+    for (uint i = gid; i < (uint)_p.n; i += gsz) v += x[i];
+    scratch[lid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = LIBAN_REDUCE_LOCAL / 2; s > 0; s >>= 1) {
+        if (lid < s) scratch[lid] = scratch[lid] + scratch[lid + s];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (lid == 0) out[group] = scratch[0];

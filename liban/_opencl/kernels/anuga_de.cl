@@ -601,6 +601,13 @@ static inline void gpu_cell_forcing_update(
     xmom_siu[k] = 0.0;
     ymom_siu[k] = 0.0;
 
+    /* LiBan: legacy's fix_negative_cells, before the RK2 average */
+    if (stage_new - bed_cv[k] < 0.0) {
+        stage_new = bed_cv[k];
+        xmom_new = 0.0;
+        ymom_new = 0.0;
+    }
+
     if (do_saxpy) {
         stage_new = a * stage_new + b * stage_bk[k];
         xmom_new  = a * xmom_new  + b * xmom_bk[k];
@@ -1571,6 +1578,60 @@ __kernel void liban_bdry_values(
     height_bv[bid] = height_ev[3 * vid + eid];
 }
 
+// ---------------------------------------------------------------------------
+// Fractional-step operators (phase 5)
+// ---------------------------------------------------------------------------
+
+// Rate_operator: rain or extraction on a set of cells, the per-cell arithmetic
+// of ANUGA's gpu_rate_operator_apply / gpu_rate_operator_apply_array. The rate
+// is one scalar, or per cell from a full-domain array. A negative rate removes
+// at most the water there and scales the momentum with the depth. influx[k]
+// (the volume added at cell k) is written only when the host needs it.
+__kernel void liban_rate_operator(
+    const int num_indices, const REAL ft, const REAL rate_scalar,
+    const int have_array, const int want_influx,
+    __global const int *indices, __global const REAL *rate_array,
+    __global const REAL *areas,
+    __global REAL *stage_cv, __global REAL *xmom_cv, __global REAL *ymom_cv,
+    __global const REAL *bed_cv, __global REAL *influx)
+{
+    const int k = get_global_id(0);
+    if (k >= num_indices) return;
+    int i = indices[k];
+    REAL rate = have_array ? rate_array[i] : rate_scalar;
+    REAL local_rate = ft * rate;
+    if (rate >= 0.0) {
+        stage_cv[i] += local_rate;
+        if (want_influx) influx[k] = local_rate * areas[k];
+    } else {
+        REAL height = stage_cv[i] - bed_cv[i];
+        REAL actual_rate = (local_rate > -height) ? local_rate : -height;
+        REAL scale_factor = (actual_rate < 0.0) ? (actual_rate + height) / (height + 1.0e-10) : 1.0;
+        stage_cv[i] += actual_rate;
+        xmom_cv[i] *= scale_factor;
+        ymom_cv[i] *= scale_factor;
+        if (want_influx) influx[k] = actual_rate * areas[k];
+    }
+}
+
+// The cells a host-side operator touches: out[j] = src[idx[j]] ...
+__kernel void liban_gather(const int m, __global const int *idx,
+                           __global const REAL *src, __global REAL *out)
+{
+    const int j = get_global_id(0);
+    if (j >= m) return;
+    out[j] = src[idx[j]];
+}
+
+// ... and back: dst[idx[j]] = vals[j].
+__kernel void liban_scatter(const int m, __global const int *idx,
+                            __global const REAL *vals, __global REAL *dst)
+{
+    const int j = get_global_id(0);
+    if (j >= m) return;
+    dst[idx[j]] = vals[j];
+}
+
 // Minimum of x[0..n) per work-group; the host (or a second pass) finishes it.
 __kernel void liban_min_reduce(const anuga_int n, __global const REAL *x,
                                __global REAL *out, __local REAL *scratch)
@@ -1584,6 +1645,24 @@ __kernel void liban_min_reduce(const anuga_int n, __global const REAL *x,
     barrier(CLK_LOCAL_MEM_FENCE);
     for (size_t s = get_local_size(0) / 2; s > 0; s >>= 1) {
         if (lid < s) scratch[lid] = fmin(scratch[lid], scratch[lid + s]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) out[get_group_id(0)] = scratch[0];
+}
+
+// Sum of x[0..n) per work-group (the boundary flux of a substep).
+__kernel void liban_sum_reduce(const anuga_int n, __global const REAL *x,
+                               __global REAL *out, __local REAL *scratch)
+{
+    const size_t gid = get_global_id(0);
+    const size_t lid = get_local_id(0);
+    const size_t gsz = get_global_size(0);
+    REAL v = 0.0;
+    for (size_t i = gid; i < (size_t)n; i += gsz) v += x[i];
+    scratch[lid] = v;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (size_t s = get_local_size(0) / 2; s > 0; s >>= 1) {
+        if (lid < s) scratch[lid] = scratch[lid] + scratch[lid + s];
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     if (lid == 0) out[get_group_id(0)] = scratch[0];

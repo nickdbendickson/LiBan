@@ -136,13 +136,9 @@ class OpenCLBackend(DeviceBackend):
         gs = ((int(n) + LOCAL_SIZE - 1) // LOCAL_SIZE) * LOCAL_SIZE
         self.k[name](self.queue, (gs,), (LOCAL_SIZE,), *args)
 
-    def _min_dt(self):
-        self.k["liban_min_reduce"](self.queue, (REDUCE_GROUPS * LOCAL_SIZE,), (LOCAL_SIZE,),
-                                   np.int64(self.n), self.cell_dt, self.partial,
-                                   cl.LocalMemory(self.realsize * LOCAL_SIZE))
-        cl.enqueue_copy(self.queue, self.partial_host, self.partial)   # blocking
-        return float(self.partial_host.min())
-
+    def _reduce(self, kernel, src, dst):
+        self.k[kernel](self.queue, (REDUCE_GROUPS * LOCAL_SIZE,), (LOCAL_SIZE,),
+                       np.int64(self.n), src, dst, cl.LocalMemory(self.realsize * LOCAL_SIZE))
 
 def attach(domain, device=None, precision=None, verbose=False):
     """Build the OpenCL back end for a domain whose boundaries are set."""
