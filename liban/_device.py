@@ -140,6 +140,9 @@ class DeviceBackend:
         self.stage_siu, self.xmom_siu, self.ymom_siu = self._zeros(n), self._zeros(n), self._zeros(n)
         self.mass_error, self.cell_dt, self.cell_bflux = self._zeros(n), self._zeros(n), self._zeros(n)
         self.max_speed = self._zeros(n)
+        # Single precision carries depth itself (see liban_forcing_and_update).
+        self.use_depth = np.int32(1 if self.single else 0)
+        self.depth_cv, self.depth_bk = self._zeros(n), self._zeros(n)
         # edge and boundary values
         self.stage_ev, self.xmom_ev, self.ymom_ev = self._zeros(3 * n), self._zeros(3 * n), self._zeros(3 * n)
         self.bed_ev, self.height_ev = self._zeros(3 * n), self._zeros(3 * n)
@@ -230,15 +233,39 @@ class DeviceBackend:
     def upload_state(self):
         """Host centroid values -> device (start, and after a yield or host operator)."""
         q = self.domain.quantities
-        # stage and elevation ride the local datum; the rest are datum-free.
-        shift = {"stage": self.Z0, "elevation": self.Z0}
-        for buf, name in ((self.stage_cv, "stage"), (self.xmom_cv, "xmomentum"),
-                          (self.ymom_cv, "ymomentum"), (self.bed_cv, "elevation"),
+        bed = np.asarray(q["elevation"].centroid_values, dtype=np.float64)
+        # The device bed, as the device holds it (rounded to working precision,
+        # relative to the datum). Stage moves between host and device as a
+        # depth over each side's own bed, so a dry cell stays exactly dry on
+        # both sides even where fp32 rounds the bed (see _stage_to_host).
+        bed_dev = self._real(bed - self.Z0)
+        self._bed_dev64 = bed_dev.astype(np.float64)
+        self._write(self.bed_cv, bed_dev)
+        stage = np.asarray(q["stage"].centroid_values, dtype=np.float64)
+        if self.use_depth:
+            depth = np.maximum(stage - bed, 0.0)
+            self._write(self.depth_cv, self._real(depth))
+        self._write(self.stage_cv, self._stage_to_dev(stage))
+        for buf, name in ((self.xmom_cv, "xmomentum"), (self.ymom_cv, "ymomentum"),
                           (self.friction_cv, "friction"), (self.height_cv, "height")):
-            vals = np.asarray(q[name].centroid_values, dtype=np.float64)
-            z = shift.get(name, 0.0)
-            self._write(buf, self._real(vals - z if z else vals))
+            self._write(buf, self._real(np.asarray(q[name].centroid_values, dtype=np.float64)))
         self.host_dirty = False
+
+    def _stage_to_dev(self, stage, idx=None):
+        """Host stage -> device stage: the host depth put on the device bed."""
+        bed = self.domain.quantities["elevation"].centroid_values
+        bed_dev = self._bed_dev64
+        if idx is not None:
+            bed, bed_dev = bed[idx], bed_dev[idx]
+        return self._real((np.asarray(stage, dtype=np.float64) - bed) + bed_dev)
+
+    def _stage_to_host(self, stage_dev, idx=None):
+        """Device stage -> host stage: the device depth put on the host bed."""
+        bed = self.domain.quantities["elevation"].centroid_values
+        bed_dev = self._bed_dev64
+        if idx is not None:
+            bed, bed_dev = bed[idx], bed_dev[idx]
+        return bed + (np.asarray(stage_dev, dtype=np.float64) - bed_dev)
 
     def sync_from_device(self):
         """Device centroid values -> host quantities (yields, host operators)."""
@@ -252,9 +279,17 @@ class DeviceBackend:
                           (self.ymom_cv, "ymomentum"), (self.height_cv, "height")):
             out = np.empty(self.n, dtype=self.real)
             self._read(buf, out)
-            vals = out.astype(np.float64)
-            if name == "stage" and self.Z0:
-                vals += self.Z0
+            if name == "stage":
+                if self.use_depth:
+                    self._read(self.depth_cv, out)
+                    vals = self.domain.quantities["elevation"].centroid_values + out.astype(np.float64)
+                else:
+                    vals = self._stage_to_host(out)
+            elif name == "height" and self.use_depth:
+                self._read(self.depth_cv, out)
+                vals = out.astype(np.float64)
+            else:
+                vals = out.astype(np.float64)
             q[name].centroid_values[:] = vals
         if getattr(self.domain, "max_speed", None) is not None:
             out = np.empty(self.n, dtype=self.real)
@@ -355,16 +390,18 @@ class DeviceBackend:
         self._bflux_op.boundary_flux_integral = (
             self._bflux_op.boundary_flux_integral + w * float(np.sum(self.bpart_host, dtype=np.float64)))
 
-    def _update(self, timestep, do_saxpy):
+    def _update(self, timestep, do_saxpy, backup_depth=0):
         d = self.domain
         R = self.real
         self._run("liban_forcing_and_update", self.n, np.int64(self.n), R(timestep),
                   np.int32(1), np.int32(do_saxpy), R(0.5), R(0.5),
                   R(d.g), R(d.minimum_allowed_height),
+                  self.use_depth, np.int32(backup_depth),
                   self.stage_cv, self.xmom_cv, self.ymom_cv, self.bed_cv, self.height_cv, self.friction_cv,
                   self.stage_eu, self.xmom_eu, self.ymom_eu,
                   self.stage_siu, self.xmom_siu, self.ymom_siu,
-                  self.stage_bk, self.xmom_bk, self.ymom_bk)
+                  self.stage_bk, self.xmom_bk, self.ymom_bk,
+                  self.depth_cv, self.depth_bk)
 
     def _choose_timestep(self, local_dt, yieldstep, finaltime):
         d = self.domain
@@ -406,7 +443,7 @@ class DeviceBackend:
         self._boundaries()
         self._fluxes(0)
         timestep = self._choose_timestep(self._min_dt(), yieldstep, finaltime)
-        self._update(timestep, 0)
+        self._update(timestep, 0, backup_depth=1)
         # Second substep: time-varying boundaries see t + dt, as in ANUGA.
         t0 = d.get_relative_time()
         d.set_relative_time(t0 + timestep)

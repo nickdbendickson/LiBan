@@ -1454,15 +1454,24 @@ __kernel void liban_compute_fluxes(
 __kernel void liban_forcing_and_update(
     const anuga_int n, const REAL timestep, const int apply_manning, const int do_saxpy,
     const REAL a, const REAL b, const REAL g, const REAL minimum_allowed_height,
+    const int use_depth, const int backup_depth,
     __global REAL * restrict stage_cv, __global REAL * restrict xmom_cv, __global REAL * restrict ymom_cv, __global REAL * restrict bed_cv, __global REAL * restrict height_cv, __global REAL * restrict friction_cv,
     __global REAL * restrict stage_eu, __global REAL * restrict xmom_eu, __global REAL * restrict ymom_eu,
     __global REAL * restrict stage_siu, __global REAL * restrict xmom_siu, __global REAL * restrict ymom_siu,
-    __global REAL * restrict stage_bk, __global REAL * restrict xmom_bk, __global REAL * restrict ymom_bk)
+    __global REAL * restrict stage_bk, __global REAL * restrict xmom_bk, __global REAL * restrict ymom_bk,
+    __global REAL * restrict depth_cv, __global REAL * restrict depth_bk)
 {
     const anuga_int q = get_global_id(0);
     if (q >= n) return;
     __global const anuga_int *iter = 0;   /* ANUGA's active-set list: LiBan runs every cell */
     const REAL seven_thirds = ANUGA_SEVEN_THIRDS;
+    /* Single precision: depth is carried as its own variable (use_depth). In
+       fp32 a stage of tens of metres above the datum resolves depth only to a
+       few micrometres, near ANUGA's dry threshold, so thin sheets would gain
+       and lose water by rounding. The water-depth update is the stage update
+       (the bed does not move), done on the depth itself; stage is then the
+       bed plus that depth. Same equations, full fp32 precision in depth. */
+    const REAL depth_old = use_depth ? depth_cv[q] : 0.0;
     /* LiBan: passive tracers are not on the OpenCL path yet (n_tracers == 0). */
     const anuga_int n_tracers = 0;
     __global REAL *t_cons = 0, *t_eu = 0, *t_bk = 0;
@@ -1488,6 +1497,20 @@ __kernel void liban_forcing_and_update(
                 t_cons[idx] = m;
             }
         }
+    }
+    if (use_depth) {
+        REAL h = depth_old;
+        if (backup_depth) depth_bk[q] = h;
+        h = h + timestep * stage_eu[q];
+        if (do_saxpy) h = a * h + b * depth_bk[q];
+        if (h < 0.0) {
+            h = 0.0;
+            xmom_cv[q] = 0.0;
+            ymom_cv[q] = 0.0;
+        }
+        depth_cv[q] = h;
+        stage_cv[q] = bed_cv[q] + h;
+        height_cv[q] = h;
     }
 }
 
@@ -1589,29 +1612,32 @@ __kernel void liban_bdry_values(
 // (the volume added at cell k) is written only when the host needs it.
 __kernel void liban_rate_operator(
     const int num_indices, const REAL ft, const REAL rate_scalar,
-    const int have_array, const int want_influx,
+    const int have_array, const int want_influx, const int use_depth,
     __global const int *indices, __global const REAL *rate_array,
     __global const REAL *areas,
     __global REAL *stage_cv, __global REAL *xmom_cv, __global REAL *ymom_cv,
-    __global const REAL *bed_cv, __global REAL *influx)
+    __global const REAL *bed_cv, __global REAL *influx, __global REAL *depth_cv)
 {
     const int k = get_global_id(0);
     if (k >= num_indices) return;
     int i = indices[k];
     REAL rate = have_array ? rate_array[i] : rate_scalar;
     REAL local_rate = ft * rate;
-    if (rate >= 0.0) {
-        stage_cv[i] += local_rate;
-        if (want_influx) influx[k] = local_rate * areas[k];
-    } else {
-        REAL height = stage_cv[i] - bed_cv[i];
-        REAL actual_rate = (local_rate > -height) ? local_rate : -height;
+    REAL height = use_depth ? depth_cv[i] : stage_cv[i] - bed_cv[i];
+    REAL actual_rate = local_rate;
+    if (rate < 0.0) {
+        actual_rate = (local_rate > -height) ? local_rate : -height;
         REAL scale_factor = (actual_rate < 0.0) ? (actual_rate + height) / (height + 1.0e-10) : 1.0;
-        stage_cv[i] += actual_rate;
         xmom_cv[i] *= scale_factor;
         ymom_cv[i] *= scale_factor;
-        if (want_influx) influx[k] = actual_rate * areas[k];
     }
+    if (use_depth) {
+        depth_cv[i] = height + actual_rate;
+        stage_cv[i] = bed_cv[i] + depth_cv[i];
+    } else {
+        stage_cv[i] += actual_rate;
+    }
+    if (want_influx) influx[k] = actual_rate * areas[k];
 }
 
 // The cells a host-side operator touches: out[j] = src[idx[j]] ...

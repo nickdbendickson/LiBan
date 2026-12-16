@@ -5,6 +5,9 @@
 # tools/liban_metal_gate.py. Usage (any args are passed to the gate script):
 #   curl -fsSL https://raw.githubusercontent.com/nickdbendickson/LiBan/<branch>/tools/mac/liban_metal_gate.sh | bash
 #   LIBAN_BRANCH=main bash liban_metal_gate.sh 200000 400 120
+# LIBAN_GATE=dam runs tools/liban_dam_gate.py instead (real dam deck: give the
+# deck folder or its .zip as the first argument), e.g.
+#   curl -fsSL <url> | LIBAN_GATE=dam bash -s -- ~/Downloads/liban_absaraka_deck.zip
 # Writes only under ~/liban_phase4 and the conda env liban_gpu.
 set -eo pipefail
 BRANCH="${LIBAN_BRANCH:-claude/project-thread-swdkj2}"
@@ -68,4 +71,19 @@ python -m pip install -q --no-build-isolation .
 
 cd "$BASE"
 echo
-python "$BASE/LiBan/tools/liban_metal_gate.py" "$@"
+if [ "${LIBAN_GATE:-metal}" = "dam" ]; then
+  DECK="$1"
+  [ -n "$DECK" ] || { echo "Give the deck folder or .zip as the first argument."; exit 1; }
+  shift
+  case "$DECK" in
+    *.zip)
+      rm -rf "$BASE/deck"
+      mkdir -p "$BASE/deck"
+      unzip -q -j -o "$DECK" -d "$BASE/deck"
+      DECK="$BASE/deck"
+      ;;
+  esac
+  python "$BASE/LiBan/tools/liban_dam_gate.py" "$DECK" --progress "$@"
+else
+  python "$BASE/LiBan/tools/liban_metal_gate.py" "$@"
+fi

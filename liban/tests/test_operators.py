@@ -190,3 +190,38 @@ def test_boundary_flux_integral_matches_legacy(method):
     assert vals[0] < 0.0                     # water leaves through the right edge
     rel = 1e-9 if _tol(mode, arg) < 1e-5 else 2e-3
     assert abs(vals[0] - vals[1]) <= rel * abs(vals[0]), vals
+
+
+def test_single_precision_thin_sheets_conserve_volume():
+    """fp32 on a high, rough bed: spreading thin sheets must not make water.
+
+    In fp32 a stage ~30 m off the datum resolves depth only to a few
+    micrometres, near the dry threshold; rebuilding depth from stage then
+    gained ~1% of the volume per hour on real terrain. The back end carries
+    depth itself in single precision, so the volume holds to round-off.
+    """
+    singles = [b for b in BACKENDS if b[1] != "double"]
+    if not singles:
+        pytest.skip("no single-precision back end here")
+    mode, arg = singles[0]
+    d = anuga.rectangular_cross_domain(40, 20, len1=2000.0, len2=1000.0)
+    d.set_quantity("elevation", lambda x, y: 300.0 + 30.0 * np.sin(x / 400.0) * np.cos(y / 300.0)
+                   - 0.01 * x + 0.3 * np.sin(x / 37.0 + y / 23.0))
+    d.set_quantity("friction", 0.06)
+    z = d.quantities["elevation"].centroid_values
+    cc = d.centroid_coordinates
+    box = (cc[:, 0] < 400.0) & (np.abs(cc[:, 1] - 500.0) < 200.0)
+    d.set_quantity("stage", np.where(box, z + 2.0, z), location="centroids")
+    d.set_boundary({t: anuga.Reflective_boundary(d) for t in d.get_boundary_tags()})
+    d.set_store(False)
+    _attach(d, mode, arg)
+    q = d.quantities
+
+    def vol():
+        return float(np.sum(np.maximum(q["stage"].centroid_values - q["elevation"].centroid_values, 0.0)
+                            * d.areas))
+
+    v0 = vol()
+    for _ in d.evolve(yieldstep=600.0, finaltime=3600.0):
+        pass
+    assert abs(vol() - v0) <= 1e-5 * v0, (v0, vol())
