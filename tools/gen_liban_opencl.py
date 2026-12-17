@@ -209,17 +209,40 @@ __kernel void liban_compute_fluxes(
 __kernel void liban_forcing_and_update(
     const anuga_int n, const double timestep, const int apply_manning, const int do_saxpy,
     const double a, const double b, const double g, const double minimum_allowed_height,
+    const int use_depth, const int backup_depth,
     {G}stage_cv, {G}xmom_cv, {G}ymom_cv, {G}bed_cv, {G}height_cv, {G}friction_cv,
     {G}stage_eu, {G}xmom_eu, {G}ymom_eu,
     {G}stage_siu, {G}xmom_siu, {G}ymom_siu,
-    {G}stage_bk, {G}xmom_bk, {G}ymom_bk)
+    {G}stage_bk, {G}xmom_bk, {G}ymom_bk,
+    {G}depth_cv, {G}depth_bk)
 {{
     const anuga_int q = get_global_id(0);
     if (q >= n) return;
     __global const anuga_int *iter = 0;   /* ANUGA's active-set list: LiBan runs every cell */
     const double seven_thirds = ANUGA_SEVEN_THIRDS;
+    /* Single precision: depth is carried as its own variable (use_depth). In
+       fp32 a stage of tens of metres above the datum resolves depth only to a
+       few micrometres, near ANUGA's dry threshold, so thin sheets would gain
+       and lose water by rounding. The water-depth update is the stage update
+       (the bed does not move), done on the depth itself; stage is then the
+       bed plus that depth. Same equations, full fp32 precision in depth. */
+    const double depth_old = use_depth ? depth_cv[q] : 0.0;
 {NOTR}    __global double *t_cons = 0, *t_eu = 0, *t_bk = 0;
     {{{upd}}}
+    if (use_depth) {{
+        double h = depth_old;
+        if (backup_depth) depth_bk[q] = h;
+        h = h + timestep * stage_eu[q];
+        if (do_saxpy) h = a * h + b * depth_bk[q];
+        if (h < 0.0) {{
+            h = 0.0;
+            xmom_cv[q] = 0.0;
+            ymom_cv[q] = 0.0;
+        }}
+        depth_cv[q] = h;
+        stage_cv[q] = bed_cv[q] + h;
+        height_cv[q] = h;
+    }}
 }}
 """)
     out.append(HANDWRITTEN)
@@ -385,29 +408,32 @@ __kernel void liban_bdry_values(
 // (the volume added at cell k) is written only when the host needs it.
 __kernel void liban_rate_operator(
     const int num_indices, const double ft, const double rate_scalar,
-    const int have_array, const int want_influx,
+    const int have_array, const int want_influx, const int use_depth,
     __global const int *indices, __global const double *rate_array,
     __global const double *areas,
     __global double *stage_cv, __global double *xmom_cv, __global double *ymom_cv,
-    __global const double *bed_cv, __global double *influx)
+    __global const double *bed_cv, __global double *influx, __global double *depth_cv)
 {
     const int k = get_global_id(0);
     if (k >= num_indices) return;
     int i = indices[k];
     double rate = have_array ? rate_array[i] : rate_scalar;
     double local_rate = ft * rate;
-    if (rate >= 0.0) {
-        stage_cv[i] += local_rate;
-        if (want_influx) influx[k] = local_rate * areas[k];
-    } else {
-        double height = stage_cv[i] - bed_cv[i];
-        double actual_rate = (local_rate > -height) ? local_rate : -height;
+    double height = use_depth ? depth_cv[i] : stage_cv[i] - bed_cv[i];
+    double actual_rate = local_rate;
+    if (rate < 0.0) {
+        actual_rate = (local_rate > -height) ? local_rate : -height;
         double scale_factor = (actual_rate < 0.0) ? (actual_rate + height) / (height + 1.0e-10) : 1.0;
-        stage_cv[i] += actual_rate;
         xmom_cv[i] *= scale_factor;
         ymom_cv[i] *= scale_factor;
-        if (want_influx) influx[k] = actual_rate * areas[k];
     }
+    if (use_depth) {
+        depth_cv[i] = height + actual_rate;
+        stage_cv[i] = bed_cv[i] + depth_cv[i];
+    } else {
+        stage_cv[i] += actual_rate;
+    }
+    if (want_influx) influx[k] = actual_rate * areas[k];
 }
 
 // The cells a host-side operator touches: out[j] = src[idx[j]] ...

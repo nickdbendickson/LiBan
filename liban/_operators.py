@@ -125,6 +125,7 @@ class OperatorRunner:
             m = self.fp.size
             self.fp_idx = b._buf(self.fp, False)
             self.fp_bufs = [b._zeros(m) for _ in range(3)]
+            self.fp_stage = b._zeros(m)
             self.fp_host = [np.empty(m, dtype=b.real) for _ in range(3)]
 
     def describe(self):
@@ -161,10 +162,13 @@ class OperatorRunner:
 
     # ------------------------------------------------------ footprint path
     def _quantities(self):
-        q = self.b.domain.quantities
-        return ((self.b.stage_cv, q["stage"], self.b.Z0),
-                (self.b.xmom_cv, q["xmomentum"], 0.0),
-                (self.b.ymom_cv, q["ymomentum"], 0.0))
+        """(device buffer, host quantity, is_stage); stage comes from depth when
+        the back end carries it (single precision)."""
+        b, q = self.b, self.b.domain.quantities
+        stage_buf = b.depth_cv if b.use_depth else b.stage_cv
+        return ((stage_buf, q["stage"], True),
+                (b.xmom_cv, q["xmomentum"], False),
+                (b.ymom_cv, q["ymomentum"], False))
 
     def _gather(self):
         b, m = self.b, int(self.fp.size)
@@ -172,11 +176,15 @@ class OperatorRunner:
             return
         for (src, _, _), out in zip(self._quantities(), self.fp_bufs):
             b._run("liban_gather", m, np.int32(m), self.fp_idx, src, out)
-        for (_, qty, z), out, host in zip(self._quantities(), self.fp_bufs, self.fp_host):
+        bed = b.domain.quantities["elevation"].centroid_values[self.fp]
+        for (_, qty, is_stage), out, host in zip(self._quantities(), self.fp_bufs, self.fp_host):
             b._read(out, host)
-            vals = host.astype(np.float64)
-            if z:
-                vals += z
+            if not is_stage:
+                vals = host.astype(np.float64)
+            elif b.use_depth:
+                vals = bed + host.astype(np.float64)
+            else:
+                vals = b._stage_to_host(host, self.fp)
             qty.centroid_values[self.fp] = vals
         # The host elevation is never changed on the device, so it is current.
 
@@ -184,9 +192,19 @@ class OperatorRunner:
         b, m = self.b, int(self.fp.size)
         if m == 0:
             return
-        for (dst, qty, z), buf in zip(self._quantities(), self.fp_bufs):
-            vals = np.asarray(qty.centroid_values[self.fp], dtype=np.float64)
-            b._write(buf, b._real(vals - z if z else vals))
+        q = b.domain.quantities
+        stage = np.asarray(q["stage"].centroid_values[self.fp], dtype=np.float64)
+        if b.use_depth:
+            depth = np.maximum(stage - q["elevation"].centroid_values[self.fp], 0.0)
+            b._write(self.fp_bufs[0], b._real(depth))
+            b._run("liban_scatter", m, np.int32(m), self.fp_idx, self.fp_bufs[0], b.depth_cv)
+            b._write(self.fp_stage, b._real(b._bed_dev64[self.fp] + depth))
+            b._run("liban_scatter", m, np.int32(m), self.fp_idx, self.fp_stage, b.stage_cv)
+        else:
+            b._write(self.fp_bufs[0], b._stage_to_dev(stage, self.fp))
+            b._run("liban_scatter", m, np.int32(m), self.fp_idx, self.fp_bufs[0], b.stage_cv)
+        for (dst, qty, _), buf in list(zip(self._quantities(), self.fp_bufs))[1:]:
+            b._write(buf, b._real(qty.centroid_values[self.fp]))
             b._run("liban_scatter", m, np.int32(m), self.fp_idx, buf, dst)
 
     # ---------------------------------------------------------- device rate
@@ -243,9 +261,9 @@ class OperatorRunner:
             negative = rate_scalar < 0.0
         R = b.real
         b._run("liban_rate_operator", st["m"], st["m"], R(ft), R(rate_scalar),
-               np.int32(have_array), np.int32(negative),
+               np.int32(have_array), np.int32(negative), b.use_depth,
                st["idx"], st["rate"], st["areas"],
-               b.stage_cv, b.xmom_cv, b.ymom_cv, b.bed_cv, st["influx"])
+               b.stage_cv, b.xmom_cv, b.ymom_cv, b.bed_cv, st["influx"], b.depth_cv)
         # Volume added, in double on the host: exact for a positive rate; a
         # negative one is clamped per cell, so sum what the kernel added.
         if negative:
