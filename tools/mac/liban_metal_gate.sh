@@ -10,7 +10,8 @@
 # argument, else LIBAN_DECK_URL (downloaded with curl), else the newest
 # liban_*deck*.zip in ~/Downloads, ~/Desktop or ~/Documents. E.g.
 #   curl -fsSL <url> | LIBAN_GATE=dam bash -s -- --modes legacy,metal
-# Writes only under ~/liban_phase4 and the conda env liban_gpu.
+# LIBAN_GATE=build only builds and installs LiBan into the env (used by the DWR Runner's
+# tools/mac/liban_runner_check.sh). Writes only under ~/liban_phase4 and the conda env liban_gpu.
 set -eo pipefail
 BRANCH="${LIBAN_BRANCH:-claude/project-thread-swdkj2}"
 
@@ -102,7 +103,9 @@ python -m pip install -q --no-build-isolation .
 
 cd "$BASE"
 echo
-if [ "${LIBAN_GATE:-metal}" = "dam" ]; then
+if [ "${LIBAN_GATE:-metal}" = "build" ]; then
+  echo "LiBan built into conda env $ENVNAME ($(python -c 'import sys; print(sys.executable)'))."
+elif [ "${LIBAN_GATE:-metal}" = "dam" ]; then
   python "$BASE/LiBan/tools/liban_dam_gate.py" "$DECK" --progress "$@"
 else
   python "$BASE/LiBan/tools/liban_metal_gate.py" "$@"

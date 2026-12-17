@@ -1008,6 +1008,11 @@ class Domain(Generic_Domain):
         # it; _ensure_gpu_interface() rebuilds it lazily after unpickling.
         state.pop('gpu_interface', None)
         state.pop('_gpu_boundary_info_initialized', None)
+        # LiBan: the device back end holds GPU buffers. The host copy is the
+        # current one at a yield (where checkpoints are taken); the back end
+        # is rebuilt from it on the first step after unpickling.
+        if state.get('_liban_backend', None) is not None:
+            state['_liban_backend'] = None
         return state
 
     def __setstate__(self, state):

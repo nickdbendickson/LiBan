@@ -1884,6 +1884,94 @@ kernel void liban_bdry_transmissive(
 }
 
 
+// Outflow-only edge (a boundary object with liban_kind = "outflow", e.g. the
+// DWR Runner's Outflow_boundary): transmissive, but where the copied momentum
+// points into the domain its normal component is mirrored (a wall), so the
+// edge never lets water in. inward[k] = 1 where it was mirrored.
+struct liban_bdry_outflow_params {
+    int num_edges;
+    int use_centroid;
+};
+kernel void liban_bdry_outflow(
+    constant liban_bdry_outflow_params& _p LIBAN_ATTR(buffer(0)),
+    device const int *_b_boundary_indices LIBAN_ATTR(buffer(1)),
+    device const int *_b_vol_ids LIBAN_ATTR(buffer(2)),
+    device const int *_b_edge_ids LIBAN_ATTR(buffer(3)),
+    device const REAL *_b_stage_cv LIBAN_ATTR(buffer(4)),
+    device const REAL *_b_xmom_cv LIBAN_ATTR(buffer(5)),
+    device const REAL *_b_ymom_cv LIBAN_ATTR(buffer(6)),
+    device const REAL *_b_bed_cv LIBAN_ATTR(buffer(7)),
+    device const REAL *_b_height_cv LIBAN_ATTR(buffer(8)),
+    device const REAL *_b_stage_ev LIBAN_ATTR(buffer(9)),
+    device const REAL *_b_xmom_ev LIBAN_ATTR(buffer(10)),
+    device const REAL *_b_ymom_ev LIBAN_ATTR(buffer(11)),
+    device const REAL *_b_bed_ev LIBAN_ATTR(buffer(12)),
+    device const REAL *_b_height_ev LIBAN_ATTR(buffer(13)),
+    device const REAL *_b_normals LIBAN_ATTR(buffer(14)),
+    device REAL *_b_stage_bv LIBAN_ATTR(buffer(15)),
+    device REAL *_b_xmom_bv LIBAN_ATTR(buffer(16)),
+    device REAL *_b_ymom_bv LIBAN_ATTR(buffer(17)),
+    device REAL *_b_bed_bv LIBAN_ATTR(buffer(18)),
+    device REAL *_b_height_bv LIBAN_ATTR(buffer(19)),
+    device int *_b_inward LIBAN_ATTR(buffer(20)),
+    uint _gid LIBAN_ATTR(thread_position_in_grid))
+{
+    const int num_edges = _p.num_edges;
+    const int use_centroid = _p.use_centroid;
+    device const int * boundary_indices = _b_boundary_indices;
+    device const int * vol_ids = _b_vol_ids;
+    device const int * edge_ids = _b_edge_ids;
+    device const REAL * stage_cv = _b_stage_cv;
+    device const REAL * xmom_cv = _b_xmom_cv;
+    device const REAL * ymom_cv = _b_ymom_cv;
+    device const REAL * bed_cv = _b_bed_cv;
+    device const REAL * height_cv = _b_height_cv;
+    device const REAL * stage_ev = _b_stage_ev;
+    device const REAL * xmom_ev = _b_xmom_ev;
+    device const REAL * ymom_ev = _b_ymom_ev;
+    device const REAL * bed_ev = _b_bed_ev;
+    device const REAL * height_ev = _b_height_ev;
+    device const REAL * normals = _b_normals;
+    device REAL * stage_bv = _b_stage_bv;
+    device REAL * xmom_bv = _b_xmom_bv;
+    device REAL * ymom_bv = _b_ymom_bv;
+    device REAL * bed_bv = _b_bed_bv;
+    device REAL * height_bv = _b_height_bv;
+    device int * inward = _b_inward;
+
+    const int k = _gid;
+    if (k >= num_edges) return;
+    int bid = boundary_indices[k];
+    int vid = vol_ids[k];
+    int eid = edge_ids[k];
+    REAL xm, ym;
+    if (use_centroid) {
+        stage_bv[bid] = stage_cv[vid];
+        xm = xmom_cv[vid];
+        ym = ymom_cv[vid];
+        bed_bv[bid] = bed_cv[vid];
+        height_bv[bid] = height_cv[vid];
+    } else {
+        stage_bv[bid] = stage_ev[3 * vid + eid];
+        xm = xmom_ev[3 * vid + eid];
+        ym = ymom_ev[3 * vid + eid];
+        bed_bv[bid] = bed_ev[3 * vid + eid];
+        height_bv[bid] = height_ev[3 * vid + eid];
+    }
+    REAL n1 = normals[vid * 6 + 2 * eid];
+    REAL n2 = normals[vid * 6 + 2 * eid + 1];
+    REAL un = xm * n1 + ym * n2;
+    int inw = (un < 0.0f) ? 1 : 0;
+    if (inw) {
+        xm = xm - 2.0f * un * n1;
+        ym = ym - 2.0f * un * n2;
+    }
+    xmom_bv[bid] = xm;
+    ymom_bv[bid] = ym;
+    inward[k] = inw;
+}
+
+
 // Dirichlet_boundary and Time_boundary (gpu_evaluate_dirichlet_boundary /
 // gpu_evaluate_time_boundary): per-edge values set by the host.
 struct liban_bdry_values_params {
@@ -2003,6 +2091,65 @@ kernel void liban_rate_operator(
 }
 
 
+// Running maxima (an operator with liban_kind = "envelope", e.g. the DWR
+// Runner's Envelope), once per step on every cell: max depth, max wet water
+// surface (where deeper than wet_depth), max speed (where at least vmin_depth
+// deep) and the first time (t_hours) the depth reached arrival_depth (arr is
+// NaN until then).
+struct liban_envelope_params {
+    int n;
+    REAL t_hours;
+    REAL vmin_depth;
+    REAL arrival_depth;
+    REAL wet_depth;
+    int use_depth;
+};
+kernel void liban_envelope(
+    constant liban_envelope_params& _p LIBAN_ATTR(buffer(0)),
+    device const REAL *_b_stage_cv LIBAN_ATTR(buffer(1)),
+    device const REAL *_b_bed_cv LIBAN_ATTR(buffer(2)),
+    device const REAL *_b_xmom_cv LIBAN_ATTR(buffer(3)),
+    device const REAL *_b_ymom_cv LIBAN_ATTR(buffer(4)),
+    device const REAL *_b_depth_cv LIBAN_ATTR(buffer(5)),
+    device REAL *_b_hmax LIBAN_ATTR(buffer(6)),
+    device REAL *_b_vmax LIBAN_ATTR(buffer(7)),
+    device REAL *_b_wmax LIBAN_ATTR(buffer(8)),
+    device REAL *_b_arr LIBAN_ATTR(buffer(9)),
+    uint _gid LIBAN_ATTR(thread_position_in_grid))
+{
+    const int n = _p.n;
+    const REAL t_hours = _p.t_hours;
+    const REAL vmin_depth = _p.vmin_depth;
+    const REAL arrival_depth = _p.arrival_depth;
+    const REAL wet_depth = _p.wet_depth;
+    const int use_depth = _p.use_depth;
+    device const REAL * stage_cv = _b_stage_cv;
+    device const REAL * bed_cv = _b_bed_cv;
+    device const REAL * xmom_cv = _b_xmom_cv;
+    device const REAL * ymom_cv = _b_ymom_cv;
+    device const REAL * depth_cv = _b_depth_cv;
+    device REAL * hmax = _b_hmax;
+    device REAL * vmax = _b_vmax;
+    device REAL * wmax = _b_wmax;
+    device REAL * arr = _b_arr;
+
+    const int i = _gid;
+    if (i >= n) return;
+    REAL h = use_depth ? depth_cv[i] : stage_cv[i] - bed_cv[i];
+    REAL w = use_depth ? bed_cv[i] + h : stage_cv[i];
+    if (h > hmax[i]) hmax[i] = h;
+    if (h > wet_depth && w > wmax[i]) wmax[i] = w;
+    if (h >= vmin_depth) {
+        REAL xm = xmom_cv[i];
+        REAL ym = ymom_cv[i];
+        REAL sp = sqrt(xm * xm + ym * ym) / h;
+        if (sp > vmax[i]) vmax[i] = sp;
+    }
+    REAL a = arr[i];
+    if (a != a && h >= arrival_depth) arr[i] = t_hours;
+}
+
+
 // The cells a host-side operator touches: out[j] = src[idx[j]] ...
 struct liban_gather_params {
     int m;
@@ -2115,11 +2262,17 @@ extern "C" void emu_liban_bdry_reflective(const void *p, void **b, uint n) {
 extern "C" void emu_liban_bdry_transmissive(const void *p, void **b, uint n) {
     for (uint i = 0; i < n; i++) liban_bdry_transmissive(*(const liban_bdry_transmissive_params *)p, (device const int *)b[0], (device const int *)b[1], (device const int *)b[2], (device const REAL *)b[3], (device const REAL *)b[4], (device const REAL *)b[5], (device const REAL *)b[6], (device const REAL *)b[7], (device const REAL *)b[8], (device const REAL *)b[9], (device const REAL *)b[10], (device const REAL *)b[11], (device const REAL *)b[12], (device REAL *)b[13], (device REAL *)b[14], (device REAL *)b[15], (device REAL *)b[16], (device REAL *)b[17], i);
 }
+extern "C" void emu_liban_bdry_outflow(const void *p, void **b, uint n) {
+    for (uint i = 0; i < n; i++) liban_bdry_outflow(*(const liban_bdry_outflow_params *)p, (device const int *)b[0], (device const int *)b[1], (device const int *)b[2], (device const REAL *)b[3], (device const REAL *)b[4], (device const REAL *)b[5], (device const REAL *)b[6], (device const REAL *)b[7], (device const REAL *)b[8], (device const REAL *)b[9], (device const REAL *)b[10], (device const REAL *)b[11], (device const REAL *)b[12], (device const REAL *)b[13], (device REAL *)b[14], (device REAL *)b[15], (device REAL *)b[16], (device REAL *)b[17], (device REAL *)b[18], (device int *)b[19], i);
+}
 extern "C" void emu_liban_bdry_values(const void *p, void **b, uint n) {
     for (uint i = 0; i < n; i++) liban_bdry_values(*(const liban_bdry_values_params *)p, (device const int *)b[0], (device const int *)b[1], (device const int *)b[2], (device const REAL *)b[3], (device const REAL *)b[4], (device const REAL *)b[5], (device const REAL *)b[6], (device const REAL *)b[7], (device REAL *)b[8], (device REAL *)b[9], (device REAL *)b[10], (device REAL *)b[11], (device REAL *)b[12], i);
 }
 extern "C" void emu_liban_rate_operator(const void *p, void **b, uint n) {
     for (uint i = 0; i < n; i++) liban_rate_operator(*(const liban_rate_operator_params *)p, (device const int *)b[0], (device const REAL *)b[1], (device const REAL *)b[2], (device REAL *)b[3], (device REAL *)b[4], (device REAL *)b[5], (device const REAL *)b[6], (device REAL *)b[7], (device REAL *)b[8], i);
+}
+extern "C" void emu_liban_envelope(const void *p, void **b, uint n) {
+    for (uint i = 0; i < n; i++) liban_envelope(*(const liban_envelope_params *)p, (device const REAL *)b[0], (device const REAL *)b[1], (device const REAL *)b[2], (device const REAL *)b[3], (device const REAL *)b[4], (device REAL *)b[5], (device REAL *)b[6], (device REAL *)b[7], (device REAL *)b[8], i);
 }
 extern "C" void emu_liban_gather(const void *p, void **b, uint n) {
     for (uint i = 0; i < n; i++) liban_gather(*(const liban_gather_params *)p, (device const int *)b[0], (device const REAL *)b[1], (device REAL *)b[2], i);

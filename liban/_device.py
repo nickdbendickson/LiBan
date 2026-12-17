@@ -24,6 +24,21 @@ import numpy as np
 
 SUPPORTED_BOUNDARIES = ("Reflective_boundary", "Transmissive_boundary",
                         "Dirichlet_boundary", "Time_boundary")
+# A boundary class of any name can ask for a device kernel by declaring
+# ``liban_kind``. "outflow": transmissive, but an edge whose momentum points
+# into the domain has its normal component mirrored (no water enters); the
+# number of such edges at the last step is written back to the object's
+# ``inward_edges`` at every sync (the DWR Runner's Outflow_boundary).
+DEVICE_BOUNDARY_KINDS = ("outflow",)
+
+
+def boundary_group(B):
+    """Kernel group of a boundary object, or None if it has no device kernel."""
+    kind = getattr(B, "liban_kind", None)
+    if kind in DEVICE_BOUNDARY_KINDS:
+        return kind
+    name = B.__class__.__name__
+    return name if name in SUPPORTED_BOUNDARIES else None
 LOCAL_SIZE = 64          # work-group size (and the min reduction's group size)
 REDUCE_GROUPS = 256      # partial minima the host finishes
 
@@ -68,10 +83,11 @@ class DeviceBackend:
     def _check_supported(self):
         d = self.domain
         bad = sorted({B.__class__.__name__ for B in d.boundary_map.values()
-                      if B is not None and B.__class__.__name__ not in SUPPORTED_BOUNDARIES})
+                      if B is not None and boundary_group(B) is None})
         if bad:
             raise NotImplementedError(f"{self.LABEL}: boundary types not on the device yet: {bad}. "
-                                      f"Supported: {list(SUPPORTED_BOUNDARIES)}")
+                                      f"Supported: {list(SUPPORTED_BOUNDARIES)}, or a class with "
+                                      f"liban_kind in {list(DEVICE_BOUNDARY_KINDS)}")
         method = d.get_timestepping_method()
         if method not in ("euler", "rk2"):
             raise NotImplementedError(f"{self.LABEL}: timestepping {method!r} not supported yet (euler, rk2)")
@@ -176,15 +192,18 @@ class DeviceBackend:
     def _init_boundaries(self):
         """Per-type edge lists, in boundary_map order as ANUGA's gpu_ext builds them."""
         d = self.domain
-        groups = {name: [] for name in SUPPORTED_BOUNDARIES}
+        groups = {name: [] for name in SUPPORTED_BOUNDARIES + DEVICE_BOUNDARY_KINDS}
+        self.outflow_objs = []          # (boundary object, number of its edges), in order
         for tag, Bo in d.boundary_map.items():
             if Bo is None:
                 continue
             ids = d.tag_boundary_cells.get(tag, None)
             if ids is None or len(ids) == 0:
                 continue
-            name = Bo.__class__.__name__
+            name = boundary_group(Bo)
             groups[name].extend(list(ids))
+            if name == "outflow":
+                self.outflow_objs.append((Bo, len(ids)))
         self.bdry = {}
         for name, ids in groups.items():
             if not ids:
@@ -194,6 +213,10 @@ class DeviceBackend:
                                self._buf(_i32(d.boundary_cells[ids]), False),
                                self._buf(_i32(d.boundary_edges[ids]), False))
         self.use_centroid = np.int32(1 if getattr(d, "centroid_transmissive_bc", False) else 0)
+        if "outflow" in self.bdry:
+            m = int(self.bdry["outflow"][0])
+            self.inward = self._zeros(m, np.int32)
+            self.inward_host = np.zeros(m, dtype=np.int32)
         # Dirichlet and Time share one kernel; their per-edge values live on the device.
         self.value_sets = []
         for name in ("Dirichlet_boundary", "Time_boundary"):
@@ -295,6 +318,14 @@ class DeviceBackend:
             out = np.empty(self.n, dtype=self.real)
             self._read(self.max_speed, out)
             self.domain.max_speed[:] = out.astype(np.float64)
+        if self.outflow_objs:
+            self._read(self.inward, self.inward_host)
+            i = 0
+            for Bo, ne in self.outflow_objs:
+                Bo.inward_edges = int(np.count_nonzero(self.inward_host[i:i + ne]))
+                i += ne
+        if getattr(self, "_ops", None) is not None:
+            self._ops.sync_envelopes()
         self._finish()
         # The host may now be read or changed (operators, user code at a yield);
         # re-upload before the next device step.
@@ -344,6 +375,14 @@ class DeviceBackend:
                       self.stage_cv, self.xmom_cv, self.ymom_cv, self.bed_cv, self.height_cv,
                       self.stage_ev, self.xmom_ev, self.ymom_ev, self.bed_ev, self.height_ev,
                       self.stage_bv, self.xmom_bv, self.ymom_bv, self.bed_bv, self.height_bv)
+        if "outflow" in self.bdry:
+            m, bi, vi, ei = self.bdry["outflow"]
+            self._run("liban_bdry_outflow", m, m, self.use_centroid, bi, vi, ei,
+                      self.stage_cv, self.xmom_cv, self.ymom_cv, self.bed_cv, self.height_cv,
+                      self.stage_ev, self.xmom_ev, self.ymom_ev, self.bed_ev, self.height_ev,
+                      self.normals,
+                      self.stage_bv, self.xmom_bv, self.ymom_bv, self.bed_bv, self.height_bv,
+                      self.inward)
 
     def _fluxes(self, substep):
         d = self.domain
