@@ -374,6 +374,52 @@ __kernel void liban_bdry_transmissive(
     }
 }
 
+// Outflow-only edge (a boundary object with liban_kind = "outflow", e.g. the
+// DWR Runner's Outflow_boundary): transmissive, but where the copied momentum
+// points into the domain its normal component is mirrored (a wall), so the
+// edge never lets water in. inward[k] = 1 where it was mirrored.
+__kernel void liban_bdry_outflow(
+    const int num_edges, const int use_centroid, __global const int *boundary_indices,
+    __global const int *vol_ids, __global const int *edge_ids,
+    __global const double *stage_cv, __global const double *xmom_cv, __global const double *ymom_cv,
+    __global const double *bed_cv, __global const double *height_cv,
+    __global const double *stage_ev, __global const double *xmom_ev, __global const double *ymom_ev,
+    __global const double *bed_ev, __global const double *height_ev, __global const double *normals,
+    __global double *stage_bv, __global double *xmom_bv, __global double *ymom_bv,
+    __global double *bed_bv, __global double *height_bv, __global int *inward)
+{
+    const int k = get_global_id(0);
+    if (k >= num_edges) return;
+    int bid = boundary_indices[k];
+    int vid = vol_ids[k];
+    int eid = edge_ids[k];
+    double xm, ym;
+    if (use_centroid) {
+        stage_bv[bid] = stage_cv[vid];
+        xm = xmom_cv[vid];
+        ym = ymom_cv[vid];
+        bed_bv[bid] = bed_cv[vid];
+        height_bv[bid] = height_cv[vid];
+    } else {
+        stage_bv[bid] = stage_ev[3 * vid + eid];
+        xm = xmom_ev[3 * vid + eid];
+        ym = ymom_ev[3 * vid + eid];
+        bed_bv[bid] = bed_ev[3 * vid + eid];
+        height_bv[bid] = height_ev[3 * vid + eid];
+    }
+    double n1 = normals[vid * 6 + 2 * eid];
+    double n2 = normals[vid * 6 + 2 * eid + 1];
+    double un = xm * n1 + ym * n2;
+    int inw = (un < 0.0) ? 1 : 0;
+    if (inw) {
+        xm = xm - 2.0 * un * n1;
+        ym = ym - 2.0 * un * n2;
+    }
+    xmom_bv[bid] = xm;
+    ymom_bv[bid] = ym;
+    inward[k] = inw;
+}
+
 // Dirichlet_boundary and Time_boundary (gpu_evaluate_dirichlet_boundary /
 // gpu_evaluate_time_boundary): per-edge values set by the host.
 __kernel void liban_bdry_values(
@@ -434,6 +480,34 @@ __kernel void liban_rate_operator(
         stage_cv[i] += actual_rate;
     }
     if (want_influx) influx[k] = actual_rate * areas[k];
+}
+
+// Running maxima (an operator with liban_kind = "envelope", e.g. the DWR
+// Runner's Envelope), once per step on every cell: max depth, max wet water
+// surface (where deeper than wet_depth), max speed (where at least vmin_depth
+// deep) and the first time (t_hours) the depth reached arrival_depth (arr is
+// NaN until then).
+__kernel void liban_envelope(
+    const int n, const double t_hours, const double vmin_depth, const double arrival_depth,
+    const double wet_depth, const int use_depth,
+    __global const double *stage_cv, __global const double *bed_cv,
+    __global const double *xmom_cv, __global const double *ymom_cv, __global const double *depth_cv,
+    __global double *hmax, __global double *vmax, __global double *wmax, __global double *arr)
+{
+    const int i = get_global_id(0);
+    if (i >= n) return;
+    double h = use_depth ? depth_cv[i] : stage_cv[i] - bed_cv[i];
+    double w = use_depth ? bed_cv[i] + h : stage_cv[i];
+    if (h > hmax[i]) hmax[i] = h;
+    if (h > wet_depth && w > wmax[i]) wmax[i] = w;
+    if (h >= vmin_depth) {
+        double xm = xmom_cv[i];
+        double ym = ymom_cv[i];
+        double sp = sqrt(xm * xm + ym * ym) / h;
+        if (sp > vmax[i]) vmax[i] = sp;
+    }
+    double a = arr[i];
+    if (a != a && h >= arrival_depth) arr[i] = t_hours;
 }
 
 // The cells a host-side operator touches: out[j] = src[idx[j]] ...

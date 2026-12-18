@@ -4,7 +4,8 @@ py3.install_sources(
 )
 py3.install_sources(
   ['tests/__init__.py', 'tests/test_liban_shim.py', 'tests/test_opencl_backend.py',
-   'tests/test_metal_backend.py', 'tests/test_operators.py'],
+   'tests/test_metal_backend.py', 'tests/test_operators.py',
+   'tests/test_runner_hooks.py'],
   subdir: 'liban/tests',
 )
 py3.install_sources(

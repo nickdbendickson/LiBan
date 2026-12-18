@@ -13,6 +13,12 @@ costs more than the step itself on a big mesh. This module avoids it:
   spatial ``Rate_operator`` -- run ANUGA's own Python/C code unchanged on the
   host, after only those cells (their "footprint") are copied off the GPU, and
   the same cells are copied back afterwards.
+* An operator that declares ``liban_kind = "envelope"`` (running maxima of
+  depth, speed and water surface plus the arrival time, e.g. the DWR
+  Runner's Envelope) runs as a GPU kernel (``liban_envelope``) on its own
+  device copy of ``hmax``, ``vmax``, ``wmax`` and ``arr``, which are copied
+  back into the operator's arrays at every sync (yield steps). It reads
+  ``arrival_depth``, ``vmin_depth`` and optionally ``wet_depth`` (0.001 m).
 * Any other operator, or a footprint covering much of the mesh, falls back to
   the full copy (all centroids off and back), exactly as before.
 
@@ -25,6 +31,8 @@ Copyright 2026 PierreD. Apache License 2.0 (see NOTICE).
 import numpy as np
 
 DEVICE_RATE = "device-rate"
+DEVICE_ENVELOPE = "device-envelope"
+ENVELOPE_ARRAYS = ("hmax", "vmax", "wmax", "arr")
 FOOTPRINT = "footprint"
 HOST = "host"
 # A footprint bigger than this share of the mesh is cheaper as a full copy.
@@ -56,6 +64,8 @@ def _tracers_on(op):
 
 def classify(op, n):
     """(kind, footprint indices or None) for one operator."""
+    if getattr(op, "liban_kind", None) == "envelope":
+        return DEVICE_ENVELOPE, None
     if getattr(op, "modifies_bed", False):
         return HOST, None
     if type(op).__name__ == "boundary_flux_integral_operator":
@@ -98,6 +108,7 @@ class OperatorRunner:
         self.b = backend
         self._key = None
         self._rate = {}
+        self._env = {}           # id(op) -> (op, device buffers), device envelopes
 
     # ------------------------------------------------------------- planning
     def _plan(self):
@@ -106,6 +117,10 @@ class OperatorRunner:
         key = tuple(id(o) for o in ops)
         if key == self._key:
             return
+        # The operator set changed: device envelopes hand their maxima back to
+        # the host first (an operator may now run there instead).
+        self.sync_envelopes()
+        self._env = {}
         self._key = key
         n = self.b.n
         plan, fps = [], []
@@ -132,7 +147,8 @@ class OperatorRunner:
         """Which path each operator takes (for logs and tests)."""
         self._plan()
         if self.full:
-            return [(type(op).__name__, HOST if k != DEVICE_RATE else "host (full copy)") for op, k in self.plan]
+            return [(type(op).__name__, HOST if k not in (DEVICE_RATE, DEVICE_ENVELOPE) else "host (full copy)")
+                    for op, k in self.plan]
         return [(type(op).__name__, k) for op, k in self.plan]
 
     # ---------------------------------------------------------------- apply
@@ -147,11 +163,14 @@ class OperatorRunner:
             return
         on_host = False
         for op, kind in self.plan:
-            if kind == DEVICE_RATE:
+            if kind in (DEVICE_RATE, DEVICE_ENVELOPE):
                 if on_host:
                     self._scatter()
                     on_host = False
-                self._device_rate(op)
+                if kind == DEVICE_RATE:
+                    self._device_rate(op)
+                else:
+                    self._device_envelope(op)
             else:
                 if not on_host:
                     self._gather()
@@ -282,3 +301,39 @@ class OperatorRunner:
             op.local_min = rate_scalar * factor if rate_scalar < 0 else 0.0
         op.cumulative_influx += influx
         d.fractional_step_volume_integral += influx
+
+    # ------------------------------------------------------ device envelope
+    def _envelope_state(self, op):
+        st = self._env.get(id(op))
+        if st is not None:
+            return st[1]
+        b = self.b
+        bufs = {}
+        for name in ENVELOPE_ARRAYS:
+            host = np.asarray(getattr(op, name), dtype=np.float64)
+            if name == "wmax":
+                host = host - b.Z0         # a water surface rides the datum (-inf stays)
+            bufs[name] = b._buf(b._real(host))
+        self._env[id(op)] = (op, bufs)
+        return bufs
+
+    def _device_envelope(self, op):
+        b, d = self.b, self.b.domain
+        bufs = self._envelope_state(op)
+        R = b.real
+        b._run("liban_envelope", b.n, np.int32(b.n), R(d.get_time() / 3600.0),
+               R(op.vmin_depth), R(op.arrival_depth), R(getattr(op, "wet_depth", 0.001)),
+               b.use_depth, b.stage_cv, b.bed_cv, b.xmom_cv, b.ymom_cv, b.depth_cv,
+               bufs["hmax"], bufs["vmax"], bufs["wmax"], bufs["arr"])
+
+    def sync_envelopes(self):
+        """Device maxima -> the operators' own arrays (in place)."""
+        b = self.b
+        for op, bufs in self._env.values():
+            out = np.empty(b.n, dtype=b.real)
+            for name in ENVELOPE_ARRAYS:
+                b._read(bufs[name], out)
+                vals = out.astype(np.float64)
+                if name == "wmax":
+                    vals += b.Z0
+                getattr(op, name)[:] = vals
