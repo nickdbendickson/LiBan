@@ -523,7 +523,15 @@ class DeviceBackend:
         the device state: the step's max speeds come back, the cells its
         histogram test marks have their momentum zeroed before the update.
         Off by default (``domain.protect_against_isolated_degenerate_timesteps``);
-        on, it costs one n-float read per step."""
+        on, it costs one n-float read per step.
+
+        Legacy computes the Manning term (compute_forcing_terms) before it
+        zeroes the momentum, while here the fused update kernel computes it
+        after, from the zeroed momentum. The results are the same: legacy's
+        ``Quantity.update`` divides the semi-implicit update by the current
+        centroid value, which is zero, so its friction term drops out of the
+        protected cell too and both leave ``dt * explicit_update`` (see
+        test_timestep_safeguards.test_protection_firing_matches_legacy)."""
         d = self.domain
         if not getattr(d, "protect_against_isolated_degenerate_timesteps", False):
             return

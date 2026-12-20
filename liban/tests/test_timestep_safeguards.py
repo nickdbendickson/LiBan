@@ -124,3 +124,37 @@ def test_protection_enabled_matches_legacy_on_a_normal_run(backend):
             pass
         return d.quantities["stage"].centroid_values.copy()
     assert float(np.max(np.abs(run(False) - run(True)))) < tol(mode, arg)
+
+
+@pytest.mark.skipif(not BACKENDS, reason="no device back end here")
+@pytest.mark.parametrize("backend", BACKENDS, ids=backend_id)
+def test_protection_firing_matches_legacy(backend):
+    """One cell racing at 50 m/s in a domain at rest trips the histogram
+    test; legacy and the device must damp it the same way. Legacy computes
+    the Manning term before it zeroes the momentum and the device after,
+    but legacy's update divides that term by the (zeroed) centroid value, so
+    both leave the protected cells with ``dt * explicit_update``."""
+    mode, arg = backend
+
+    def run(dev, protect):
+        d = _domain()
+        d.set_timestepping_method("euler")
+        d.protect_against_isolated_degenerate_timesteps = protect
+        xy = d.centroid_coordinates
+        k = int(np.argmin((xy[:, 0] - 30.0) ** 2 + (xy[:, 1] - 50.0) ** 2))
+        d.quantities["xmomentum"].set_values(50.0, indices=[k], location="centroids")
+        if dev:
+            attach(d, mode, arg)
+        for _ in d.evolve(yieldstep=0.02, finaltime=0.02):
+            pass
+        return k, [d.quantities[q].centroid_values.copy()
+                   for q in ("stage", "xmomentum", "ymomentum")]
+
+    k, legacy = run(False, True)
+    _, device = run(True, True)
+    _, unprotected = run(False, False)
+    # The protection fired: without it the racing cell keeps most of its momentum.
+    assert unprotected[1][k] > 30.0 and abs(legacy[1][k]) < 10.0
+    assert abs(unprotected[1][k] - device[1][k]) > 30.0
+    for want, got in zip(legacy, device):
+        assert float(np.max(np.abs(want - got))) < tol(mode, arg)
