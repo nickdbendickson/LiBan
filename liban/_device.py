@@ -47,6 +47,37 @@ def _i32(a):
     return np.ascontiguousarray(a, dtype=np.int32).ravel()
 
 
+def isolated_degenerate_cells(max_speed):
+    """Cells ANUGA's isolated-degenerate-timestep protection damps.
+
+    The test of ``Domain.apply_protection_against_isolated_degenerate_timesteps``:
+    nothing while the top speed is under 10 m/s; otherwise a 10-bin histogram
+    of the cell speeds whose bins 4-8 are empty while the top bin is not marks
+    the cells in the top bin (isolated racing triangles) to have their
+    momentum zeroed.
+
+    Parameters
+    ----------
+    max_speed : ndarray
+        Per-cell maximum wave speed of the step (``domain.max_speed``).
+
+    Returns
+    -------
+    ndarray
+        int32 cell indices; empty when nothing is to be done.
+    """
+    speed = np.asarray(max_speed, dtype=np.float64).ravel()
+    none = np.zeros(0, dtype=np.int32)
+    if speed.size == 0 or float(np.max(speed)) < 10.0:
+        return none
+    from anuga.utilities.numerical_tools import create_bins, histogram
+    bins = create_bins(speed, 10)
+    hist = histogram(speed, bins)
+    if len(hist) > 1 and hist[-1] > 0 and hist[4] == hist[5] == hist[6] == hist[7] == hist[8] == 0:
+        return np.flatnonzero(speed > bins[-1]).astype(np.int32)
+    return none
+
+
 class DeviceBackend:
     """Device copy of one ANUGA domain plus the step loop that runs on it."""
 
@@ -469,6 +500,43 @@ class DeviceBackend:
                   self.stage_bk, self.xmom_bk, self.ymom_bk,
                   self.depth_cv, self.depth_bk)
 
+    def _protect_isolated_degenerate(self):
+        """ANUGA's apply_protection_against_isolated_degenerate_timesteps, on
+        the device state: the step's max speeds come back, the cells its
+        histogram test marks have their momentum zeroed before the update.
+        Off by default (``domain.protect_against_isolated_degenerate_timesteps``);
+        on, it costs one n-float read per step."""
+        d = self.domain
+        if not getattr(d, "protect_against_isolated_degenerate_timesteps", False):
+            return
+        speed = np.empty(self.n, dtype=self.real)
+        self._read(self.max_speed, speed)
+        cells = isolated_degenerate_cells(speed)
+        if cells.size == 0:
+            return
+        m = np.int32(cells.size)
+        idx = self._buf(cells, False)
+        zeros = self._zeros(cells.size)
+        for buf in (self.xmom_cv, self.ymom_cv, self.max_speed):
+            self._run("liban_scatter", m, m, idx, zeros, buf)
+        if getattr(d, "max_speed", None) is not None:
+            d.max_speed[cells] = 0.0
+
+    def _too_small_timestep(self, timestep):
+        """ANUGA's stop on a degenerate time step (shallow_water_domain.update_timestep)."""
+        import anuga.utilities.log as log
+        d = self.domain
+        msg = "WARNING: Too small timestep %.16f reached " % timestep
+        msg += "even after %d steps of 1 order scheme" % d.max_smallsteps
+        log.info(msg)
+        # The statistics read the host arrays: bring the step's state back first.
+        try:
+            self.sync_from_device()
+            log.info(d.timestepping_statistics(track_speeds=True))
+        except Exception as e:  # the stop itself must still be reported
+            log.debug("timestepping statistics not available: %s" % e)
+        raise Exception(msg)
+
     def _choose_timestep(self, local_dt, yieldstep, finaltime):
         d = self.domain
         max_timestep = d._get_max_timestep_to_output_times(yieldstep, finaltime)
@@ -478,11 +546,15 @@ class DeviceBackend:
         else:
             timestep = d.CFL * local_dt
             recorded = min(timestep, d.evolve_max_timestep)
-        if timestep > max_timestep:
-            timestep = max_timestep
         d.recorded_max_timestep = max(recorded, d.recorded_max_timestep)
         d.recorded_min_timestep = min(recorded, d.recorded_min_timestep)
         d.flux_timestep = local_dt
+        if recorded < d.evolve_min_timestep:
+            # A degenerate mesh or state (a zero cell time step) would
+            # otherwise leave evolve() stepping forever without advancing.
+            self._too_small_timestep(recorded)
+        if timestep > max_timestep:
+            timestep = max_timestep
         return timestep
 
     # ------------------------------------------------------------- the steps
@@ -503,6 +575,7 @@ class DeviceBackend:
         self._extrapolate()
         self._boundaries()
         self._fluxes(0)
+        self._protect_isolated_degenerate()
         timestep = self._choose_timestep(self._min_dt(), yieldstep, finaltime)
         self._update(timestep, 0)
         self.domain.timestep = timestep
@@ -514,6 +587,7 @@ class DeviceBackend:
         self._extrapolate()
         self._boundaries()
         self._fluxes(0)
+        self._protect_isolated_degenerate()
         timestep = self._choose_timestep(self._min_dt(), yieldstep, finaltime)
         self._update(timestep, 0, backup_depth=1)
         # Second substep: time-varying boundaries see t + dt, as in ANUGA.
