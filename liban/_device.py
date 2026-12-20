@@ -80,7 +80,7 @@ class DeviceBackend:
         return np.ascontiguousarray(a, dtype=self.idx_dtype).ravel()
 
     # ------------------------------------------------------------------ setup
-    def _check_supported(self):
+    def _check_boundaries_supported(self):
         d = self.domain
         bad = sorted({B.__class__.__name__ for B in d.boundary_map.values()
                       if B is not None and boundary_group(B) is None})
@@ -88,6 +88,10 @@ class DeviceBackend:
             raise NotImplementedError(f"{self.LABEL}: boundary types not on the device yet: {bad}. "
                                       f"Supported: {list(SUPPORTED_BOUNDARIES)}, or a class with "
                                       f"liban_kind in {list(DEVICE_BOUNDARY_KINDS)}")
+
+    def _check_supported(self):
+        d = self.domain
+        self._check_boundaries_supported()
         method = d.get_timestepping_method()
         if method not in ("euler", "rk2"):
             raise NotImplementedError(f"{self.LABEL}: timestepping {method!r} not supported yet (euler, rk2)")
@@ -143,7 +147,6 @@ class DeviceBackend:
         self.neighbour_edges = B(I(d.neighbour_edges), False)
         self.surrogate_neighbours = B(I(d.surrogate_neighbours), False)
         self.number_of_boundaries = B(I(d.number_of_boundaries), False)
-        self.boundary_limit_mask = B(I(d.boundary_limit_mask), False)
         tff = getattr(d, "tri_full_flag", None)
         self.have_tff = np.int32(tff is not None)
         self.tri_full_flag = B(I(tff if tff is not None else np.ones(n)), False)
@@ -189,9 +192,33 @@ class DeviceBackend:
         self._bflux_pending = None
         self.global_size = ((n + LOCAL_SIZE - 1) // LOCAL_SIZE) * LOCAL_SIZE
 
-    def _init_boundaries(self):
-        """Per-type edge lists, in boundary_map order as ANUGA's gpu_ext builds them."""
+    def _boundary_snapshot(self):
+        """What the device boundary set-up was built from: the boundary object
+        of every tag (by identity) and the transmissive flavour."""
         d = self.domain
+        return (tuple((tag, Bo) for tag, Bo in d.boundary_map.items()),
+                bool(getattr(d, "centroid_transmissive_bc", False)))
+
+    def _boundaries_changed(self):
+        tags, cen = self._boundary_snapshot()
+        old_tags, old_cen = self._bmap
+        if cen != old_cen or len(tags) != len(old_tags):
+            return True
+        return any(t != ot or Bo is not oBo for (t, Bo), (ot, oBo) in zip(tags, old_tags))
+
+    def _init_boundaries(self):
+        """Per-type edge lists, in boundary_map order as ANUGA's gpu_ext builds them.
+
+        Called again from ``_begin_step`` when ``domain.set_boundary()`` has
+        changed the map since (a new boundary kind on a tag, or a new Time or
+        Dirichlet object): ANUGA legacy applies the new boundary at the next
+        step, so the device must too.
+        """
+        d = self.domain
+        self._bmap = self._boundary_snapshot()
+        # Which edges the limiter treats as prescribed (set_boundary rebuilds it
+        # from the boundary classes' limiter_prescribes).
+        self.boundary_limit_mask = self._buf(self._idx(d.boundary_limit_mask), False)
         groups = {name: [] for name in SUPPORTED_BOUNDARIES + DEVICE_BOUNDARY_KINDS}
         self.outflow_objs = []          # (boundary object, number of its edges), in order
         for tag, Bo in d.boundary_map.items():
@@ -462,6 +489,12 @@ class DeviceBackend:
     def _begin_step(self):
         if self.host_dirty:
             self.upload_state()
+        if self._boundaries_changed():
+            # domain.set_boundary() since the last step: rebuild the edge
+            # lists and value sets from the new map (and refuse a kind the
+            # device has no kernel for, as at construction).
+            self._check_boundaries_supported()
+            self._init_boundaries()
         self._push_boundary_values()
 
     def evolve_one_euler_step(self, yieldstep, finaltime):
