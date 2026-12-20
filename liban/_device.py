@@ -348,13 +348,8 @@ class DeviceBackend:
             bed, bed_dev = bed[idx], bed_dev[idx]
         return bed + (np.asarray(stage_dev, dtype=np.float64) - bed_dev)
 
-    def sync_from_device(self):
-        """Device centroid values -> host quantities (yields, host operators)."""
-        if self.host_dirty:
-            # The host copy is already the newer one (synced, maybe changed by
-            # an operator, and the device has not stepped since): keep it.
-            return
-        self._settle_bflux()
+    def _read_centroids(self):
+        """Device stage, momenta and height -> the host centroid arrays."""
         q = self.domain.quantities
         for buf, name in ((self.stage_cv, "stage"), (self.xmom_cv, "xmomentum"),
                           (self.ymom_cv, "ymomentum"), (self.height_cv, "height")):
@@ -372,6 +367,29 @@ class DeviceBackend:
             else:
                 vals = out.astype(np.float64)
             q[name].centroid_values[:] = vals
+
+    def pull_centroids(self):
+        """Refresh the host centroid values for a reader between steps.
+
+        ANUGA's evolve loop reads the host centroids after every step when
+        quantities are monitored (``update_extrema``); a yield is the only
+        other time they come back. Unlike :meth:`sync_from_device` this does
+        not make the host the newer copy, so nothing is re-uploaded before the
+        next step: the reader may look, not change.
+        """
+        if self.host_dirty:
+            return          # the host is already the current copy
+        self._read_centroids()
+        self._finish()
+
+    def sync_from_device(self):
+        """Device centroid values -> host quantities (yields, host operators)."""
+        if self.host_dirty:
+            # The host copy is already the newer one (synced, maybe changed by
+            # an operator, and the device has not stepped since): keep it.
+            return
+        self._settle_bflux()
+        self._read_centroids()
         if getattr(self.domain, "max_speed", None) is not None:
             out = np.empty(self.n, dtype=self.real)
             self._read(self.max_speed, out)

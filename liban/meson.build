@@ -7,7 +7,7 @@ py3.install_sources(
    'tests/test_opencl_backend.py', 'tests/test_metal_backend.py',
    'tests/test_operators.py', 'tests/test_runner_hooks.py',
    'tests/test_rate_operator_state.py', 'tests/test_boundary_change.py',
-   'tests/test_timestep_safeguards.py'],
+   'tests/test_timestep_safeguards.py', 'tests/test_extrema_monitoring.py'],
   subdir: 'liban/tests',
 )
 py3.install_sources(
