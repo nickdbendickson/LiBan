@@ -246,6 +246,12 @@ class _EmuRuntime:
         if not os.path.lexists(so):
             tmp = so + f".{os.getpid()}.tmp"
             subprocess.run([cxx, *flags, "-x", "c++", KERNEL_FILE, "-o", tmp], check=True)
+            # The compiler creates its output 0777 & ~umask, so under a
+            # group-writable umask (0002, the default for ordinary users on
+            # Ubuntu and Fedora desktops) the library would come out 0775
+            # and fail the check below on every run. Make it ours alone
+            # before it takes the name the next run loads.
+            os.chmod(tmp, 0o700)
             os.replace(tmp, so)
         _require_private(so, directory=False)
         self.lib = ctypes.CDLL(so)

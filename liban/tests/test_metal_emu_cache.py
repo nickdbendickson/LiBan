@@ -88,6 +88,45 @@ def test_planted_library_symlink_is_refused(tmp_path):
     _metal._require_private(str(real), directory=False)   # a plain file of ours is fine
 
 
+def test_compiled_library_is_private_under_a_group_writable_umask(monkeypatch, tmp_path):
+    """The compiler creates its output 0777 & ~umask; with umask 0002 (the
+    default for ordinary users on Ubuntu and Fedora desktops) the library
+    came out 0775 and the ownership check refused it on every run. The
+    runtime must make the library its own before it takes the cached name."""
+    import ctypes
+    import subprocess
+    cache = tmp_path / "emu"
+    monkeypatch.setenv(_metal.EMU_CACHE_ENV, str(cache))
+    monkeypatch.setattr(_metal, "_read_source", lambda: "// kernels")
+    compiled = []
+
+    def fake_compiler(cmd, check):
+        out = cmd[cmd.index("-o") + 1]
+        with open(out, "wb") as f:
+            f.write(b"\0")
+        if POSIX:
+            os.chmod(out, 0o775)               # 0777 & ~0002: a compiler's output under that umask
+        compiled.append(out)
+
+    monkeypatch.setattr(subprocess, "run", fake_compiler)
+    monkeypatch.setattr(ctypes, "CDLL", lambda path: path)
+    old = os.umask(0o002)
+    try:
+        rt = _metal._EmuRuntime()
+    finally:
+        os.umask(old)
+    assert len(compiled) == 1
+    so = rt.lib
+    assert os.path.dirname(so) == str(cache) and os.path.isfile(so)
+    assert not os.path.exists(compiled[0])     # the temporary name was renamed
+    if POSIX:
+        assert stat.S_IMODE(os.stat(so).st_mode) == 0o700
+    _metal._require_private(so, directory=False)
+    # A second runtime loads the cached library without recompiling.
+    _metal._EmuRuntime()
+    assert len(compiled) == 1
+
+
 @pytest.mark.skipif(sys.platform == "darwin" and _metal.metal_available(), reason="real Metal here")
 def test_emulation_compiles_into_the_private_cache(monkeypatch, tmp_path):
     if not (shutil.which(os.environ.get("CXX", "c++")) or shutil.which("c++")):
