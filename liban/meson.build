@@ -3,9 +3,10 @@ py3.install_sources(
   subdir: 'liban',
 )
 py3.install_sources(
-  ['tests/__init__.py', 'tests/test_liban_shim.py', 'tests/test_opencl_backend.py',
-   'tests/test_metal_backend.py', 'tests/test_operators.py',
-   'tests/test_runner_hooks.py'],
+  ['tests/__init__.py', 'tests/_devices.py', 'tests/test_liban_shim.py',
+   'tests/test_opencl_backend.py', 'tests/test_metal_backend.py',
+   'tests/test_operators.py', 'tests/test_runner_hooks.py',
+   'tests/test_rate_operator_state.py'],
   subdir: 'liban/tests',
 )
 py3.install_sources(
