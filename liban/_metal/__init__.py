@@ -19,15 +19,18 @@ Testing without a Mac: ``LIBAN_METAL_DEVICE=cpu-emulation`` (or
 ``device='cpu-emulation'``) compiles the same .metal file as plain C++ with the
 system compiler and runs each kernel as a loop on the CPU. It exercises the
 generated kernel code and this driver's argument packing; it says nothing
-about Metal's compiler or speed.
+about Metal's compiler or speed. The compiled library is kept in a private
+per-user directory (``LIBAN_METAL_EMU_CACHE`` to choose it).
 
 Copyright 2026 PierreD. Apache License 2.0 (see NOTICE).
 """
 
 import ctypes
+import getpass
 import hashlib
 import os
 import platform
+import stat
 import struct
 import subprocess
 import tempfile
@@ -179,6 +182,53 @@ class _MetalRuntime:
             raise RuntimeError(f"LiBan Metal: GPU command buffer failed: {cb.error()}")
 
 
+EMU_CACHE_ENV = "LIBAN_METAL_EMU_CACHE"
+
+
+def _require_private(path, directory):
+    """Refuse a cache path another local user could have planted or changed.
+
+    The compiled kernels are loaded with ``ctypes``, so the directory and the
+    shared object must be a regular directory/file (no symlink) and, where the
+    OS has file owners, ours and not writable by group or others.
+    """
+    what = "directory" if directory else "file"
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(f"LiBan Metal emulation: cache {what} {path!r} is a symlink; "
+                           f"set {EMU_CACHE_ENV} to a private directory")
+    if directory and not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"LiBan Metal emulation: cache path {path!r} is not a directory")
+    if not directory and not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"LiBan Metal emulation: cached kernel {path!r} is not a regular file")
+    if hasattr(os, "getuid"):
+        if st.st_uid != os.getuid():
+            raise RuntimeError(f"LiBan Metal emulation: cache {what} {path!r} is owned by uid "
+                               f"{st.st_uid}, not {os.getuid()}; set {EMU_CACHE_ENV} to a private directory")
+        if st.st_mode & 0o022:
+            raise RuntimeError(f"LiBan Metal emulation: cache {what} {path!r} is writable by group or "
+                               f"others (mode {stat.S_IMODE(st.st_mode):o}); set {EMU_CACHE_ENV} to a "
+                               f"private directory")
+
+
+def emu_cache_dir():
+    """The per-user directory the emulation keeps its compiled kernels in.
+
+    ``LIBAN_METAL_EMU_CACHE`` names it; otherwise it is
+    ``<tempdir>/liban_metal_emu-<uid or user name>``, created mode 0700. It
+    is checked with :func:`_require_private` before use: a shared, predictable
+    path in the temp directory would let another user of the machine put a
+    library there under the name the next run loads.
+    """
+    path = os.environ.get(EMU_CACHE_ENV)
+    if not path:
+        owner = str(os.getuid()) if hasattr(os, "getuid") else getpass.getuser()
+        path = os.path.join(tempfile.gettempdir(), f"liban_metal_emu-{owner}")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    _require_private(path, directory=True)
+    return path
+
+
 class _EmuRuntime:
     """The .metal source compiled as C++ and run on the CPU (tests only)."""
 
@@ -191,13 +241,13 @@ class _EmuRuntime:
         flags = ["-O2", "-std=c++17", "-shared", "-fPIC", "-ffp-contract=off", "-fno-fast-math",
                  "-DLIBAN_METAL_CPU_EMU", "-w"]
         key = hashlib.sha256((src + cxx + " ".join(flags)).encode()).hexdigest()[:16]
-        cache = os.path.join(tempfile.gettempdir(), "liban_metal_emu")
-        os.makedirs(cache, exist_ok=True)
+        cache = emu_cache_dir()
         so = os.path.join(cache, f"anuga_de_{key}.so")
-        if not os.path.exists(so):
+        if not os.path.lexists(so):
             tmp = so + f".{os.getpid()}.tmp"
             subprocess.run([cxx, *flags, "-x", "c++", KERNEL_FILE, "-o", tmp], check=True)
             os.replace(tmp, so)
+        _require_private(so, directory=False)
         self.lib = ctypes.CDLL(so)
         self._fn = {}
 

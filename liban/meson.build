@@ -4,10 +4,10 @@ py3.install_sources(
 )
 py3.install_sources(
   ['tests/__init__.py', 'tests/_devices.py', 'tests/test_liban_shim.py',
-   'tests/test_opencl_backend.py', 'tests/test_metal_backend.py',
-   'tests/test_operators.py', 'tests/test_runner_hooks.py',
-   'tests/test_rate_operator_state.py', 'tests/test_boundary_change.py',
-   'tests/test_timestep_safeguards.py', 'tests/test_extrema_monitoring.py'],
+   'tests/test_opencl_backend.py', 'tests/test_metal_backend.py', 'tests/test_operators.py',
+   'tests/test_runner_hooks.py', 'tests/test_rate_operator_state.py',
+   'tests/test_boundary_change.py', 'tests/test_timestep_safeguards.py',
+   'tests/test_extrema_monitoring.py', 'tests/test_metal_emu_cache.py'],
   subdir: 'liban/tests',
 )
 py3.install_sources(
