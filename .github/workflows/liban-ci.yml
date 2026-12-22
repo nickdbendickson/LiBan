@@ -28,15 +28,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: OpenMP on macOS
+      - name: Compiler with OpenMP on macOS
         if: runner.os == 'macOS'
-        run: brew install libomp
+        # Apple's clang refuses -fopenmp, which ANUGA's build passes: use Homebrew's LLVM.
+        run: |
+          brew install llvm libomp
+          LLVM="$(brew --prefix llvm)"; OMP="$(brew --prefix libomp)"
+          {
+            echo "CC=$LLVM/bin/clang"
+            echo "CXX=$LLVM/bin/clang++"
+            echo "CPPFLAGS=-I$OMP/include"
+            echo "LDFLAGS=-L$OMP/lib"
+          } >> "$GITHUB_ENV"
       - name: Build tools and runtime deps
         run: |
           python -m pip install --upgrade pip
           python -m pip install meson-python meson ninja Cython pybind11 numpy \
-            dill matplotlib netCDF4 scipy meshpy pyproj xarray pytest pyopencl pocl-binary-distribution
-          if [ "$RUNNER_OS" = macOS ]; then python -m pip install pyobjc-framework-Metal; fi
+            dill matplotlib netCDF4 scipy meshpy pyproj xarray pytest pyopencl
+          # PoCL (OpenCL on the CPU) has Linux packages only; the Mac job tests Metal.
+          if [ "$RUNNER_OS" = macOS ]; then
+            python -m pip install pyobjc-framework-Metal
+          else
+            python -m pip install pocl-binary-distribution
+          fi
       - name: Generated OpenCL and Metal kernels are up to date
         run: python tools/gen_liban_opencl.py --check
       - name: Metal kernels compile with Apple's offline compiler
