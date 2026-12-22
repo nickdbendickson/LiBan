@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import anuga
+from anuga.rain.raster_rate_operator import ARR_rate_operator, Raster_rate_operator
 from liban import _operators
 from liban.tests._devices import BACKENDS, attach, backend_id, skip_without_backend, tol
 
@@ -116,6 +117,100 @@ def test_set_rate_to_spatial_function_leaves_the_device_path(backend):
     _same(ref, got, mode, arg)
     plan = dict(b._ops.describe())
     assert plan["Rate_operator"] != _operators.DEVICE_RATE
+
+
+def _run_moved_region(d, kind, how):
+    """Rain on a square that moves across the domain after 10 s."""
+    rate = {"scalar": 2.0e-3, "spatial": lambda x, y: 2.0e-3 + 0.0 * x,
+            "spatial, time": lambda x, y, t: 2.0e-3 + 0.0 * x}[kind]
+    op = anuga.Rate_operator(d, rate=rate, polygon=[[20, 20], [60, 20], [60, 80], [20, 80]])
+    new = anuga.Region(d, polygon=[[140, 20], [180, 20], [180, 80], [140, 80]]).indices
+
+    def on_yield(dom, t):
+        if 9.0 < t < 11.0:
+            if how == "in place":
+                assert len(new) == len(op.indices)
+                op.indices[:] = new
+            else:
+                op.indices = new
+            op.set_areas()
+            op.set_full_indices()
+    return _evolve(d, on_yield)
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=backend_id)
+@pytest.mark.parametrize("how", ["new array", "in place"])
+@pytest.mark.parametrize("kind", ["scalar", "spatial", "spatial, time"])
+def test_region_moved_mid_run(kind, how, backend):
+    """The rain must fall on the new cells. A spatial rate used to add its
+    water to host cells that were never copied to the device, and still book it."""
+    mode, arg = backend
+    ref = _run_moved_region(_domain(), kind, how)
+    dev = _domain()
+    b = attach(dev, mode, arg)
+    got = _run_moved_region(dev, kind, how)
+    want = _operators.DEVICE_RATE if kind == "scalar" else _operators.FOOTPRINT
+    assert dict(b._ops.describe())["Rate_operator"] == want
+    _same(ref, got, mode, arg)
+
+
+class _Raster:
+    """Gridded rain: three 10 s slices, in metres per slice."""
+    times = np.array([0.0, 10.0, 20.0])
+    time_step = 10.0
+
+    def extract_data_at_locations(self, points):
+        return np.outer([0.01, 0.03, 0.02], 0.5 + np.asarray(points)[:, 0] / 200.0)
+
+
+class _Pattern:
+    """An ARR temporal pattern: percent of the event depth per 0.1 minute."""
+    Tplot = np.arange(6) * 0.1
+    Rplot = np.array([0.0, 8.0, 20.0, 40.0, 30.0, 2.0])
+    Ev_dep = 40.0
+    Tstep = 0.1
+    Ev_dur = 1
+
+
+class _Storm(anuga.Rate_operator):
+    """Rain on a band that the operator itself moves every step."""
+
+    def __call__(self):
+        x = self.domain.centroid_coordinates[:, 0]
+        start = 20.0 + 3.0 * self.domain.get_time()
+        self.indices = np.flatnonzero((x > start) & (x < start + 40.0))
+        self.set_areas()
+        self.set_full_indices()
+        super().__call__()
+
+
+def _own_call(d, kind):
+    if kind == "raster":
+        return Raster_rate_operator(d, _Raster())
+    if kind == "ARR":
+        return ARR_rate_operator(d, np.full(len(d), 40.0), _Pattern())
+    rate = 2.0e-3 if kind == "storm" else (lambda x, y: 2.0e-3 + 0.0 * x)
+    return _Storm(d, rate=rate, indices=np.arange(40))
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=backend_id)
+@pytest.mark.parametrize("kind", ["raster", "ARR", "storm", "spatial storm"])
+def test_subclass_with_its_own_call_is_called(kind, backend):
+    """anuga.rain's raster and ARR operators choose the rain of the moment in
+    __call__. The device used to skip it and give no rain, without a word."""
+    mode, arg = backend
+
+    def run(dev):
+        d = _domain()
+        op = _own_call(d, kind)
+        b = attach(d, mode, arg) if dev else None
+        start = d.quantities["stage"].centroid_values.copy()
+        out = _evolve(d, lambda dom, t: None)
+        if dev:
+            assert dict(b._ops.describe())[type(op).__name__] == _operators.HOST
+        assert np.any(out[0] != start) and out[1] > 1.0      # it did rain
+        return out
+    _same(run(False), run(True), mode, arg)
 
 
 @pytest.mark.parametrize("backend", BACKENDS[:1], ids=backend_id)

@@ -5703,6 +5703,11 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
 
         nvtxRangePush('update_boundary')
 
+        # LiBan: a device step evaluates its own boundaries, so this runs at the
+        # start of evolve() and at yields only; the next step takes the values over.
+        if getattr(self, '_liban_backend', None) is not None:
+            self._liban_backend.host_boundary_new = True
+
         # Time-varying tracer inflow concentrations, if any. Hooked here rather
         # than at update_boundary()'s eight call sites in generic_domain, and a
         # no-op unless set_tracer_boundary() was given a callable.

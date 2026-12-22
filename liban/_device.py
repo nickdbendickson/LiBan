@@ -95,6 +95,10 @@ class DeviceBackend:
         self._init_boundaries()
         self.upload_state()
         self.host_dirty = False
+        # The domain's boundary values are newer than the device's: true at the
+        # start, and again whenever Domain.update_boundary() has run (evolve()
+        # calls it at its start and at yields). See _upload_boundary_values.
+        self.host_boundary_new = True
         if verbose:
             print(f"{self.LABEL}: {self.device_label}, "
                   f"{self.precision}, {self.n} triangles, {self.nb} boundary edges"
@@ -290,25 +294,71 @@ class DeviceBackend:
             vals = [self._zeros(m), self._zeros(m), self._zeros(m)]
             host = [np.zeros(m, dtype=self.real), np.zeros(m, dtype=self.real), np.zeros(m, dtype=self.real)]
             self.value_sets.append((name, objs, vals, host))
-        self._push_boundary_values(force=True)
+        self._dirichlet_pushed = None
+        self._push_boundary_values()
 
-    def _push_boundary_values(self, force=False):
+    def _push_boundary_values(self):
+        """Dirichlet and Time values -> device, before each substep's boundaries.
+
+        ANUGA legacy reads a Dirichlet object's values every step, so a script
+        may raise a tailwater by changing the object it already set, with or
+        without another set_boundary(). They seldom do change, so they are
+        written only when they differ from the last ones pushed.
+        """
         # Component 0 is stage, so it rides the datum; 1/2 are momenta (datum-free).
         for name, objs, bufs, host in self.value_sets:
-            if name == "Dirichlet_boundary" and not force:
-                continue
+            if name == "Dirichlet_boundary":
+                values = [tuple(float(x) for x in Bo.dirichlet_values[:3]) for Bo, _ in objs]
+                if values == self._dirichlet_pushed:
+                    continue
+                self._dirichlet_pushed = values
+            else:
+                # Copied at the call: two functions may fill and return one array.
+                values = [tuple(float(x) for x in Bo.get_boundary_values()[:3]) for Bo, _ in objs]
             i = 0
-            for Bo, ne in objs:
-                if name == "Dirichlet_boundary":
-                    v = Bo.dirichlet_values
-                else:
-                    v = Bo.get_boundary_values()
+            for (_, ne), v in zip(objs, values):
                 host[0][i:i + ne] = self.real(float(v[0]) - self.Z0)
                 host[1][i:i + ne] = self.real(float(v[1]))
                 host[2][i:i + ne] = self.real(float(v[2]))
                 i += ne
             for j in range(3):
                 self._write(bufs[j], host[j])
+
+    def _upload_boundary_values(self):
+        """The domain's boundary values -> device, when the domain's are the newer.
+
+        The limiter reads the values on prescribed edges before the step's own
+        boundary kernels write them, and nothing else writes the edges of a tag
+        mapped to None. So the device must start from what ANUGA evaluated at
+        the start of evolve() or at the yield, or from what a host operator left.
+        Between those the device's are the newer ones, and the domain gets them
+        back in sync_from_device().
+        """
+        if self.nb:
+            for buf, values, shift in self._boundary_values():
+                self._write(buf, self._real(np.asarray(values, dtype=np.float64) - shift))
+        self.host_boundary_new = False
+
+    def _boundary_values(self):
+        """(device buffer, the domain's array, datum) of each conserved quantity."""
+        q = self.domain.quantities
+        return ((self.stage_bv, q["stage"].boundary_values, self.Z0),
+                (self.xmom_bv, q["xmomentum"].boundary_values, 0.0),
+                (self.ymom_bv, q["ymomentum"].boundary_values, 0.0))
+
+    def _read_boundary_values(self):
+        """The last substep's boundary values -> the domain, as legacy leaves them.
+
+        At a yield ANUGA extrapolates to the edges with them before it updates
+        them, and it never updates a tag mapped to None: that one keeps the
+        values it had when it was switched.
+        """
+        if self.host_boundary_new or not self.nb:
+            return          # the domain's are the newer ones
+        out = np.empty(self.nb, dtype=self.real)
+        for buf, values, shift in self._boundary_values():
+            self._read(buf, out)
+            values[:] = out.astype(np.float64) + shift
 
     # ---------------------------------------------------------- host <-> device
     def upload_state(self):
@@ -390,6 +440,7 @@ class DeviceBackend:
             return
         self._settle_bflux()
         self._read_centroids()
+        self._read_boundary_values()
         if getattr(self.domain, "max_speed", None) is not None:
             out = np.empty(self.n, dtype=self.real)
             self._read(self.max_speed, out)
@@ -587,6 +638,8 @@ class DeviceBackend:
     def _begin_step(self):
         if self.host_dirty:
             self.upload_state()
+        if self.host_boundary_new:
+            self._upload_boundary_values()
         if self._boundaries_changed():
             # domain.set_boundary() since the last step: rebuild the edge
             # lists and value sets from the new map (and refuse a kind the

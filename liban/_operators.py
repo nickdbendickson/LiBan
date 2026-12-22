@@ -20,7 +20,9 @@ costs more than the step itself on a big mesh. This module avoids it:
   back into the operator's arrays at every sync (yield steps). It reads
   ``arrival_depth``, ``vmin_depth`` and optionally ``wet_depth`` (0.001 m).
 * Any other operator, or a footprint covering much of the mesh, falls back to
-  the full copy (all centroids off and back), exactly as before.
+  the full copy (all centroids and boundary values off and back). So does a
+  ``Rate_operator`` subclass with its own ``__call__``, such as ``anuga.rain``'s
+  raster and ARR operators.
 
 Operators run in registration order whatever the path, so results do not
 depend on how a script orders them.
@@ -62,6 +64,13 @@ def _tracers_on(op):
         return True
 
 
+def _same_indices(indices, kept):
+    """An operator's index set against the copy kept of it (None: every cell)."""
+    if indices is None or kept is None:
+        return indices is None and kept is None
+    return np.array_equal(np.asarray(indices).ravel(), np.asarray(kept).ravel())
+
+
 def classify(op, n):
     """(kind, footprint indices or None) for one operator."""
     if getattr(op, "liban_kind", None) == "envelope":
@@ -74,6 +83,11 @@ def classify(op, n):
         return FOOTPRINT, np.zeros(0, dtype=int)
     if isinstance(op, _rate_cls()):
         if _tracers_on(op):
+            return HOST, None
+        if type(op).__call__ is not _rate_cls().__call__:
+            # A subclass that does something of its own each step (anuga.rain's
+            # raster and ARR operators pick the time slice of the rain there):
+            # only calling it gives its rate and its cells.
             return HOST, None
         if (not op.rate_spatial and not op.rate_xarray
                 and op.rate_type in ("scalar", "t", "quantity", "centroid_array")):
@@ -107,6 +121,7 @@ class OperatorRunner:
     def __init__(self, backend):
         self.b = backend
         self._key = None
+        self._regions = []       # (rate operator, copy of its indices) on the footprint path
         self._rate = {}
         self._env = {}           # id(op) -> (op, device buffers), device envelopes
 
@@ -118,11 +133,17 @@ class OperatorRunner:
         return (id(op), getattr(op, "rate_type", None), bool(getattr(op, "rate_spatial", False)),
                 bool(getattr(op, "rate_xarray", False)))
 
+    def _regions_moved(self):
+        """True if a rate operator run on its footprint has other cells than
+        planned (``op.indices`` replaced or edited, as legacy would follow):
+        its water would go to host cells that are not copied to the device."""
+        return any(not _same_indices(op.indices, idx) for op, idx in self._regions)
+
     def _plan(self):
         d = self.b.domain
         ops = list(d.fractional_step_operators)
         key = tuple(self._op_key(o) for o in ops)
-        if key == self._key:
+        if key == self._key and not self._regions_moved():
             return
         # The operator set changed: device envelopes hand their maxima back to
         # the host first (an operator may now run there instead).
@@ -131,11 +152,14 @@ class OperatorRunner:
         self._key = key
         n = self.b.n
         plan, fps = [], []
+        self._regions = []
         for op in ops:
             kind, fp = classify(op, n)
             plan.append((op, kind))
             if kind == FOOTPRINT:
                 fps.append(fp)
+                if isinstance(op, _rate_cls()):
+                    self._regions.append((op, None if op.indices is None else np.array(op.indices)))
         # Device rate state only for operators still run on the device (an
         # operator that left the set must not leave its state behind for the
         # next object to be given its id).
@@ -176,6 +200,9 @@ class OperatorRunner:
             b.sync_from_device()
             for op, _ in self.plan:
                 op()
+            # They may have written boundary values too, and the sync above made
+            # the domain's the current ones: the next step takes them over.
+            b.host_boundary_new = True
             return
         on_host = False
         for op, kind in self.plan:
@@ -254,13 +281,8 @@ class OperatorRunner:
         """False once the operator no longer matches the state built for it."""
         if st["op"] is not op or st["rate_type"] != op.rate_type:
             return False
-        idx = op.indices
-        if idx is not st["idx_src"]:
-            if (idx is None) != (st["idx_src"] is None):
-                return False
-            if idx is not None and not np.array_equal(np.asarray(idx).ravel(), st["idx_host"]):
-                return False
-        return True
+        # By content: the script may edit the index array in place.
+        return _same_indices(op.indices, None if st["all_cells"] else st["idx_host"])
 
     def _rate_state(self, op):
         """Device state of one Rate_operator: indices, areas and, for a
@@ -296,7 +318,7 @@ class OperatorRunner:
             mask = np.zeros(len(idx), dtype=bool)
             mask[np.asarray(fid)] = True
             mass_areas[~mask] = 0.0
-        st = {"op": op, "rate_type": op.rate_type, "idx_src": idx_src, "idx_host": idx,
+        st = {"op": op, "rate_type": op.rate_type, "all_cells": idx_src is None, "idx_host": idx,
               "mass_areas": mass_areas,
               "m": np.int32(idx.size), "idx": b._buf(idx, False),
               "areas": b._buf(b._real(mass_areas), False), "area_sum": float(mass_areas.sum()),
