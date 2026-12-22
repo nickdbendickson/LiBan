@@ -101,6 +101,16 @@ class DeviceBackend:
             raise NotImplementedError(f"{self.LABEL}: forcing terms not on the device yet: {others}")
         if getattr(d, "vegetation_mode", 0):
             raise NotImplementedError(f"{self.LABEL}: vegetation drag is not on the device yet")
+        # Ghost cells are another part of the mesh's cells: after every substep they
+        # must be copied from there, and the parts must agree on the time step. The
+        # device step does neither, and the answer would be wrong without a word.
+        # (Separate serial domains on the ranks of an MPI job have none and are fine.)
+        tff = getattr(d, "tri_full_flag", None)
+        if (getattr(d, "numproc", 1) > 1 or getattr(d, "ghost_recv_dict", None)
+                or (tff is not None and not np.all(np.asarray(tff) == 1))):
+            raise NotImplementedError(f"{self.LABEL}: a domain split over MPI processes, or with ghost "
+                                      "cells (a periodic mesh), is not on the device yet. "
+                                      "Use set_compute_mode('legacy')")
 
     def _set_datum(self):
         """Local datum for the single-precision path; zero (no-op) in double."""

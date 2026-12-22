@@ -13,7 +13,9 @@ import numpy as np
 import pytest
 
 import anuga
+from anuga.abstract_2d_finite_volumes.mesh_factory import rectangular_periodic
 from anuga.operators.base_operator import Operator
+from anuga.shallow_water.shallow_water_domain import Domain
 from liban import _operators
 
 BACKENDS = []
@@ -225,3 +227,41 @@ def test_single_precision_thin_sheets_conserve_volume():
     for _ in d.evolve(yieldstep=600.0, finaltime=3600.0):
         pass
     assert abs(vol() - v0) <= 1e-5 * v0, (v0, vol())
+
+
+# ------------------------------------------------ a domain split into parts
+# A mesh split over MPI processes (or a periodic one) keeps copies of another
+# part's cells. They have to be refreshed after every substep, and the parts have
+# to agree on the time step. The device step does neither yet, so it is refused.
+def _periodic():
+    points, elements, boundary, send, recv = rectangular_periodic(12, 4, 60.0, 20.0)
+    d = Domain(points, elements, boundary, full_send_dict=send, ghost_recv_dict=recv)
+    d.set_store(False)
+    d.set_quantity("elevation", 0.0)
+    d.set_quantity("stage", lambda x, y: 1.0 + 0.3 * np.sin(2.0 * np.pi * x / 60.0))
+    R = anuga.Reflective_boundary(d)
+    d.set_boundary({t: (None if t == "ghost" else R) for t in d.get_boundary_tags()})
+    return d
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=lambda b: f"{b[0]}-{b[1] or 'gpu'}")
+def test_ghost_cells_are_refused(backend):
+    d = _periodic()
+    assert np.any(d.tri_full_flag == 0)
+    with pytest.raises(NotImplementedError, match="ghost cells"):
+        _attach(d, *backend)
+
+
+@pytest.mark.parametrize("backend", BACKENDS[:1], ids=lambda b: f"{b[0]}-{b[1] or 'gpu'}")
+def test_a_part_without_ghost_cells_is_refused_too(backend):
+    """Every rank must stop, or the others would wait for it for ever."""
+    d = _domain()
+    d.numproc = 2
+    with pytest.raises(NotImplementedError, match="MPI"):
+        _attach(d, *backend)
+
+
+def test_ghost_cells_still_run_on_legacy():
+    d = _periodic()
+    for _ in d.evolve(yieldstep=1.0, finaltime=1.0):
+        pass
