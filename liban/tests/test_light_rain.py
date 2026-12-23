@@ -56,11 +56,11 @@ CASES = {
 }
 
 
-def _lake(method="rk2"):
+def _lake(method="rk2", depth=30.0):
     d = anuga.rectangular_cross_domain(12, 12, len1=200.0, len2=200.0)
     d.set_store(False)
     d.set_timestepping_method(method)
-    d.set_quantity("elevation", -30.0)
+    d.set_quantity("elevation", -depth)
     d.set_quantity("friction", 0.03)
     d.set_quantity("stage", 0.0)
     d.set_boundary({t: anuga.Reflective_boundary(d) for t in d.get_boundary_tags()})
@@ -88,6 +88,36 @@ def test_volume_gained_is_the_volume_booked(case, method, backend):
     booked = float(d.fractional_step_volume_integral)
     assert abs(booked) > 0.1
     assert (_volume(d) - start) / booked == pytest.approx(1.0, abs=1e-3)
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=backend_id)
+def test_the_first_upload_keeps_the_remainder(backend):
+    """10.1 m has no exact single precision value: what the first upload rounds
+    off must be kept, or the volume is out by one offset per cell."""
+    d = _lake(depth=10.1)
+    anuga.Rate_operator(d, rate=RATE)
+    attach(d, *backend)
+    start = _volume(d)
+    for _ in d.evolve(yieldstep=10.0, finaltime=10.0):
+        pass
+    assert (_volume(d) - start) / d.fractional_step_volume_integral == pytest.approx(1.0, abs=1e-3)
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=backend_id)
+def test_a_rebuilt_back_end_carries_on_exactly(backend):
+    """A resumed run rebuilds the back end from the host state."""
+    def run(rebuild):
+        d = _lake()
+        d.set_quantity("stage", lambda x, y: 0.05 * np.cos(np.pi * x / 200.0))
+        anuga.Rate_operator(d, rate=RATE)
+        attach(d, *backend)
+        for t in d.evolve(yieldstep=5.0, finaltime=10.0):
+            if rebuild and t == 5.0:
+                attach(d, *backend)
+        return [d.quantities[k].centroid_values.copy() for k in ("stage", "xmomentum", "ymomentum")]
+
+    for whole, resumed in zip(run(False), run(True)):
+        np.testing.assert_array_equal(resumed, whole)
 
 
 @pytest.mark.parametrize("backend", BACKENDS, ids=backend_id)

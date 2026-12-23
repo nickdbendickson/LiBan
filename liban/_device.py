@@ -93,6 +93,8 @@ class DeviceBackend:
         self._set_datum()
         self._alloc()
         self._init_boundaries()
+        if self.use_depth:
+            self._operator_runner()._plan()     # may call carry_depth(): before the upload
         self.upload_state()
         self.host_dirty = False
         # The domain's boundary values are newer than the device's: true at the
@@ -104,12 +106,15 @@ class DeviceBackend:
                   f"{self.precision}, {self.n} triangles, {self.nb} boundary edges"
                   + (f", datum Z0={self.Z0:.3f} O=({self.Ox:.1f},{self.Oy:.1f})" if self.single else ""))
 
-    def apply_fractional_steps(self):
-        """Run the domain's fractional-step operators (see liban/_operators.py)."""
+    def _operator_runner(self):
         if getattr(self, "_ops", None) is None:
             from liban._operators import OperatorRunner
             self._ops = OperatorRunner(self)
-        self._ops.apply()
+        return self._ops
+
+    def apply_fractional_steps(self):
+        """Run the domain's fractional-step operators (see liban/_operators.py)."""
+        self._operator_runner().apply()
 
     def _idx(self, a):
         return np.ascontiguousarray(a, dtype=self.idx_dtype).ravel()
@@ -655,6 +660,8 @@ class DeviceBackend:
     # ------------------------------------------------------------- the steps
     def _begin_step(self):
         if self.host_dirty:
+            if self.use_depth:
+                self._operator_runner()._plan()     # the same, for operators added since
             self.upload_state()
         if self.host_boundary_new:
             self._upload_boundary_values()
