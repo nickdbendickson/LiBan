@@ -13,11 +13,6 @@ Known limits of a GPU run:
 
 - A rate, inflow or boundary function that reads the model's own depth or stage sees the values of
   the last yield, not of the last step.
-- Single precision (Metal, and OpenCL with `single`) can lose part of a small inlet flow into a large
-  deep lake as it spreads, because its rise per step is smaller than the rounding of the depth. In 10
-  minutes on 1 km2 of 30 m deep water, the default `euler` step lost 1 to 2 % of 1 m3/s and up to half
-  of 0.1 m3/s; `rk2` lost about half of 1 m3/s and most of 0.1 m3/s. Rain keeps what rounding drops
-  and arrives in full.
 
 ## Plan
 

@@ -397,10 +397,10 @@ class DeviceBackend:
     def carry_depth(self):
         """Single precision: from here on keep what rounding drops from the depth.
 
-        One step of light rain on deep water is smaller than the rounding of the
-        depth. Every cell rounds the same way at every step, so the rain was lost
-        or counted up to twice over a run. Asked for by the operators that may
-        add such small amounts; a run without them keeps its arithmetic.
+        One step of light rain on deep water, or of a small inflow spreading over
+        it, is smaller than the rounding of the depth. Cells round the same way
+        step after step, so the water was lost or counted twice over a run. Asked
+        for when an operator may add or move water; other runs keep their arithmetic.
         """
         self.carry = np.int32(self.use_depth)
 

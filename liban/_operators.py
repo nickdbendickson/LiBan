@@ -174,8 +174,8 @@ class OperatorRunner:
         if self.fp.size > FOOTPRINT_MAX_SHARE * n:
             self.full = True
         self.plan = plan
-        if self.full or self._regions or any(k == DEVICE_RATE for _, k in plan):
-            self.b.carry_depth()        # rain, or an operator that may add as little
+        if self.full or self.fp.size or any(k == DEVICE_RATE for _, k in plan):
+            self.b.carry_depth()        # an operator that may add or move water
         self.fp_bufs = None
         if not self.full and self.fp.size:
             b = self.b

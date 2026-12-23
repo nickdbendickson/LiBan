@@ -1,4 +1,4 @@
-"""LiBan: light rain on deep water arrives in single precision too.
+"""LiBan: light rain on deep water, and small inflows, arrive in single precision too.
 
 One step of 5 mm/h is about 1e-7 m. The depth of a 30 m lake is stored to 2e-6 m
 in single precision, so the rain was rounded away at every step, where it lands
@@ -56,8 +56,8 @@ CASES = {
 }
 
 
-def _lake(method="rk2", depth=30.0):
-    d = anuga.rectangular_cross_domain(12, 12, len1=200.0, len2=200.0)
+def _lake(method="rk2", depth=30.0, n=12, length=200.0):
+    d = anuga.rectangular_cross_domain(n, n, len1=length, len2=length)
     d.set_store(False)
     d.set_timestepping_method(method)
     d.set_quantity("elevation", -depth)
@@ -121,11 +121,25 @@ def test_a_rebuilt_back_end_carries_on_exactly(backend):
 
 
 @pytest.mark.parametrize("backend", BACKENDS, ids=backend_id)
-def test_only_rain_changes_the_arithmetic(backend):
-    """The remainder of the depth is kept in single precision, and only when an
-    operator may add amounts that small: an inlet run stays as it was."""
+@pytest.mark.parametrize("method", ["euler", "rk2"])
+def test_a_small_inflow_spreads_in_full(method, backend):
+    """The inlet's own cells rise enough; the far cells it spreads to do not."""
+    d = _lake(method, n=20, length=1000.0)
+    anuga.Inlet_operator(d, [[100.0, 480.0], [100.0, 520.0]], Q=0.1)
+    attach(d, *backend)
+    start = _volume(d)
+    for _ in d.evolve(yieldstep=60.0, finaltime=120.0):
+        pass
+    booked = float(d.fractional_step_volume_integral)
+    assert booked == pytest.approx(12.0, rel=1e-6)
+    assert (_volume(d) - start) / booked == pytest.approx(1.0, abs=2e-3)
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=backend_id)
+def test_only_operators_change_the_arithmetic(backend):
+    """The remainder is kept in single precision only, and only once an operator
+    may add water: a run without one stays as it was."""
     d = _lake()
-    anuga.Inlet_operator(d, [[90.0, 100.0], [110.0, 100.0]], Q=5.0)
     b = attach(d, *backend)
     for _ in d.evolve(yieldstep=1.0, finaltime=1.0):
         pass
