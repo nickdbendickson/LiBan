@@ -1454,12 +1454,12 @@ __kernel void liban_compute_fluxes(
 __kernel void liban_forcing_and_update(
     const anuga_int n, const REAL timestep, const int apply_manning, const int do_saxpy,
     const REAL a, const REAL b, const REAL g, const REAL minimum_allowed_height,
-    const int use_depth, const int backup_depth,
+    const int use_depth, const int backup_depth, const int carry,
     __global REAL * restrict stage_cv, __global REAL * restrict xmom_cv, __global REAL * restrict ymom_cv, __global REAL * restrict bed_cv, __global REAL * restrict height_cv, __global REAL * restrict friction_cv,
     __global REAL * restrict stage_eu, __global REAL * restrict xmom_eu, __global REAL * restrict ymom_eu,
     __global REAL * restrict stage_siu, __global REAL * restrict xmom_siu, __global REAL * restrict ymom_siu,
     __global REAL * restrict stage_bk, __global REAL * restrict xmom_bk, __global REAL * restrict ymom_bk,
-    __global REAL * restrict depth_cv, __global REAL * restrict depth_bk)
+    __global REAL * restrict depth_cv, __global REAL * restrict depth_bk, __global REAL * restrict depth_rem, __global REAL * restrict rem_bk)
 {
     const anuga_int q = get_global_id(0);
     if (q >= n) return;
@@ -1500,15 +1500,40 @@ __kernel void liban_forcing_and_update(
     }
     if (use_depth) {
         REAL h = depth_old;
+        REAL rem = 0.0;
         if (backup_depth) depth_bk[q] = h;
-        h = h + timestep * stage_eu[q];
-        if (do_saxpy) h = a * h + b * depth_bk[q];
+        if (carry) {
+            /* The same update, keeping what each addition drops to rounding in
+               depth_rem for the next one (Knuth's TwoSum: exact without fast
+               math). Light rain on deep water is smaller than that rounding,
+               both where it lands and where it spreads to. */
+            rem = depth_rem[q];
+            if (backup_depth) rem_bk[q] = rem;
+            REAL add = timestep * stage_eu[q] + rem;
+            REAL sum = h + add;
+            REAL got = sum - h;
+            rem = (h - (sum - got)) + (add - got);
+            h = sum;
+            if (do_saxpy) {
+                h = a * h;
+                add = b * depth_bk[q];
+                sum = h + add;
+                got = sum - h;
+                rem = ((h - (sum - got)) + (add - got)) + (a * rem + b * rem_bk[q]);
+                h = sum;
+            }
+        } else {
+            h = h + timestep * stage_eu[q];
+            if (do_saxpy) h = a * h + b * depth_bk[q];
+        }
         if (h < 0.0) {
             h = 0.0;
+            rem = 0.0;
             xmom_cv[q] = 0.0;
             ymom_cv[q] = 0.0;
         }
         depth_cv[q] = h;
+        if (carry) depth_rem[q] = rem;
         stage_cv[q] = bed_cv[q] + h;
         height_cv[q] = h;
     }
@@ -1656,13 +1681,16 @@ __kernel void liban_bdry_values(
 // is one scalar, or per cell from a full-domain array. A negative rate removes
 // at most the water there and scales the momentum with the depth. influx[k]
 // (the volume added at cell k) is written only when the host needs it.
+// Single precision (use_depth): what rounding drops from the new depth is kept in
+// depth_rem for the next addition, as in liban_forcing_and_update.
 __kernel void liban_rate_operator(
     const int num_indices, const REAL ft, const REAL rate_scalar,
     const int have_array, const int want_influx, const int use_depth,
     __global const int *indices, __global const REAL *rate_array,
     __global const REAL *areas,
     __global REAL *stage_cv, __global REAL *xmom_cv, __global REAL *ymom_cv,
-    __global const REAL *bed_cv, __global REAL *influx, __global REAL *depth_cv)
+    __global const REAL *bed_cv, __global REAL *influx, __global REAL *depth_cv,
+    __global REAL *depth_rem)
 {
     const int k = get_global_id(0);
     if (k >= num_indices) return;
@@ -1678,8 +1706,17 @@ __kernel void liban_rate_operator(
         ymom_cv[i] *= scale_factor;
     }
     if (use_depth) {
-        depth_cv[i] = height + actual_rate;
-        stage_cv[i] = bed_cv[i] + depth_cv[i];
+        REAL add = actual_rate + depth_rem[i];
+        REAL h = height + add;
+        REAL got = h - height;
+        REAL rem = (height - (h - got)) + (add - got);   /* exact: Knuth's TwoSum */
+        if (h < 0.0) {                    /* an earlier step rounded up: still owed */
+            rem += h;
+            h = 0.0;
+        }
+        depth_cv[i] = h;
+        depth_rem[i] = rem;
+        stage_cv[i] = bed_cv[i] + h;
     } else {
         stage_cv[i] += actual_rate;
     }

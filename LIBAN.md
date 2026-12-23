@@ -13,9 +13,10 @@ Known limits of a GPU run:
 
 - A rate, inflow or boundary function that reads the model's own depth or stage sees the values of
   the last yield, not of the last step.
-- Single precision (Metal, and OpenCL with `single`) loses or over-counts very light rain on deep
-  water, because one step's rain is smaller than the rounding of the depth. Use double precision
-  or `'legacy'` for that.
+- Single precision (Metal, and OpenCL with `single`) can lose part of a very small inlet flow into a
+  large deep lake as it spreads, because its rise per step is smaller than the rounding of the depth:
+  1 % of 1 m3/s and up to half of 0.1 m3/s in 10 minutes on 1 km2 of 30 m deep water. Rain keeps what
+  rounding drops and arrives in full.
 
 ## Plan
 

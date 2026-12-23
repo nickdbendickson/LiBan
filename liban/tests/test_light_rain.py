@@ -1,0 +1,107 @@
+"""LiBan: light rain on deep water arrives in single precision too.
+
+One step of 5 mm/h is about 1e-7 m. The depth of a 30 m lake is stored to 2e-6 m
+in single precision, so the rain was rounded away at every step, where it lands
+and where it spreads to, while the full volume was booked. In a closed lake the
+volume gained must be the volume booked, whatever path the operator takes.
+"""
+import numpy as np
+import pytest
+
+import anuga
+from anuga.operators.base_operator import Operator
+from anuga.rain.raster_rate_operator import Raster_rate_operator
+from liban import _operators
+from liban.tests._devices import BACKENDS, attach, backend_id, skip_without_backend
+
+skip_without_backend()
+
+RATE = 5.0 / 3.6e6                  # 5 mm/h in m/s
+BOX = [[60, 60], [140, 60], [140, 140], [60, 140]]
+
+
+class _Raster:
+    times = np.array([0.0, 1000.0])
+    time_step = 1000.0
+
+    def extract_data_at_locations(self, points):
+        return np.full((2, len(points)), RATE * 1000.0)
+
+
+class _NoOp(Operator):
+    """Unknown to LiBan: the whole state goes to the host and back every step."""
+
+    def __call__(self):
+        pass
+
+    def parallel_safe(self):
+        return True
+
+
+def _spatial(x, y):
+    return RATE + 0.0 * x
+
+
+# name: (operators, path of the rain, seconds between yields)
+CASES = {
+    "everywhere": (lambda d: anuga.Rate_operator(d, rate=RATE), _operators.DEVICE_RATE, 10.0),
+    "yield every step": (lambda d: anuga.Rate_operator(d, rate=RATE), _operators.DEVICE_RATE, 0.2),
+    "in a box": (lambda d: anuga.Rate_operator(d, rate=RATE, polygon=BOX), _operators.DEVICE_RATE, 10.0),
+    "extraction in a box": (lambda d: anuga.Rate_operator(d, rate=-RATE, polygon=BOX),
+                            _operators.DEVICE_RATE, 10.0),
+    "spatial in a box": (lambda d: anuga.Rate_operator(d, rate=_spatial, polygon=BOX),
+                         _operators.FOOTPRINT, 10.0),
+    "raster in a box": (lambda d: Raster_rate_operator(d, _Raster(), polygon=BOX), _operators.HOST, 10.0),
+    "beside a host operator": (lambda d: (anuga.Rate_operator(d, rate=RATE), _NoOp(d)), None, 10.0),
+}
+
+
+def _lake(method="rk2"):
+    d = anuga.rectangular_cross_domain(12, 12, len1=200.0, len2=200.0)
+    d.set_store(False)
+    d.set_timestepping_method(method)
+    d.set_quantity("elevation", -30.0)
+    d.set_quantity("friction", 0.03)
+    d.set_quantity("stage", 0.0)
+    d.set_boundary({t: anuga.Reflective_boundary(d) for t in d.get_boundary_tags()})
+    return d
+
+
+def _volume(d):
+    q = d.quantities
+    return float(np.sum((q["stage"].centroid_values - q["elevation"].centroid_values) * d.areas))
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=backend_id)
+@pytest.mark.parametrize("method", ["euler", "rk2"])
+@pytest.mark.parametrize("case", CASES)
+def test_volume_gained_is_the_volume_booked(case, method, backend):
+    operators, path, yieldstep = CASES[case]
+    d = _lake(method)
+    operators(d)
+    b = attach(d, *backend)
+    start = _volume(d)
+    for _ in d.evolve(yieldstep=yieldstep, finaltime=20.0):
+        pass
+    if path is not None:
+        assert path in dict(b._ops.describe()).values()
+    booked = float(d.fractional_step_volume_integral)
+    assert abs(booked) > 0.1
+    assert (_volume(d) - start) / booked == pytest.approx(1.0, abs=1e-3)
+
+
+@pytest.mark.parametrize("backend", BACKENDS, ids=backend_id)
+def test_only_rain_changes_the_arithmetic(backend):
+    """The remainder of the depth is kept in single precision, and only when an
+    operator may add amounts that small: an inlet run stays as it was."""
+    d = _lake()
+    anuga.Inlet_operator(d, [[90.0, 100.0], [110.0, 100.0]], Q=5.0)
+    b = attach(d, *backend)
+    for _ in d.evolve(yieldstep=1.0, finaltime=1.0):
+        pass
+    assert not b.carry
+    rain = anuga.Rate_operator(d, rate=RATE)
+    for _ in d.evolve(yieldstep=1.0, finaltime=2.0, skip_initial_step=True):
+        pass
+    assert rain.cumulative_influx > 0.0
+    assert bool(b.carry) == bool(b.single)

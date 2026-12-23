@@ -197,6 +197,10 @@ class DeviceBackend:
         # Single precision carries depth itself (see liban_forcing_and_update).
         self.use_depth = np.int32(1 if self.single else 0)
         self.depth_cv, self.depth_bk = self._zeros(n), self._zeros(n)
+        # ... and, once carry_depth() asks for it, what rounding drops from it.
+        self.carry = np.int32(0)
+        self.depth_rem = self._zeros(n if self.single else 1)
+        self.rem_bk = self._zeros(n if self.single else 1)
         # edge and boundary values
         self.stage_ev, self.xmom_ev, self.ymom_ev = self._zeros(3 * n), self._zeros(3 * n), self._zeros(3 * n)
         self.bed_ev, self.height_ev = self._zeros(3 * n), self._zeros(3 * n)
@@ -375,12 +379,25 @@ class DeviceBackend:
         stage = np.asarray(q["stage"].centroid_values, dtype=np.float64)
         if self.use_depth:
             depth = np.maximum(stage - bed, 0.0)
-            self._write(self.depth_cv, self._real(depth))
+            depth_dev = self._real(depth)
+            self._write(self.depth_cv, depth_dev)
+            if self.carry:
+                self._write(self.depth_rem, self._real(depth - depth_dev))
         self._write(self.stage_cv, self._stage_to_dev(stage))
         for buf, name in ((self.xmom_cv, "xmomentum"), (self.ymom_cv, "ymomentum"),
                           (self.friction_cv, "friction"), (self.height_cv, "height")):
             self._write(buf, self._real(np.asarray(q[name].centroid_values, dtype=np.float64)))
         self.host_dirty = False
+
+    def carry_depth(self):
+        """Single precision: from here on keep what rounding drops from the depth.
+
+        One step of light rain on deep water is smaller than the rounding of the
+        depth. Every cell rounds the same way at every step, so the rain was lost
+        or counted up to twice over a run. Asked for by the operators that may
+        add such small amounts; a run without them keeps its arithmetic.
+        """
+        self.carry = np.int32(self.use_depth)
 
     def _stage_to_dev(self, stage, idx=None):
         """Host stage -> device stage: the host depth put on the device bed."""
@@ -401,22 +418,23 @@ class DeviceBackend:
     def _read_centroids(self):
         """Device stage, momenta and height -> the host centroid arrays."""
         q = self.domain.quantities
-        for buf, name in ((self.stage_cv, "stage"), (self.xmom_cv, "xmomentum"),
-                          (self.ymom_cv, "ymomentum"), (self.height_cv, "height")):
-            out = np.empty(self.n, dtype=self.real)
+        out = np.empty(self.n, dtype=self.real)
+        for buf, name in ((self.xmom_cv, "xmomentum"), (self.ymom_cv, "ymomentum")):
             self._read(buf, out)
-            if name == "stage":
-                if self.use_depth:
-                    self._read(self.depth_cv, out)
-                    vals = self.domain.quantities["elevation"].centroid_values + out.astype(np.float64)
-                else:
-                    vals = self._stage_to_host(out)
-            elif name == "height" and self.use_depth:
-                self._read(self.depth_cv, out)
-                vals = out.astype(np.float64)
-            else:
-                vals = out.astype(np.float64)
-            q[name].centroid_values[:] = vals
+            q[name].centroid_values[:] = out.astype(np.float64)
+        if self.use_depth:
+            self._read(self.depth_cv, out)
+            depth = out.astype(np.float64)
+            if self.carry:
+                self._read(self.depth_rem, out)
+                depth = np.maximum(depth + out.astype(np.float64), 0.0)
+            q["stage"].centroid_values[:] = q["elevation"].centroid_values + depth
+            q["height"].centroid_values[:] = depth
+        else:
+            self._read(self.stage_cv, out)
+            q["stage"].centroid_values[:] = self._stage_to_host(out)
+            self._read(self.height_cv, out)
+            q["height"].centroid_values[:] = out.astype(np.float64)
 
     def pull_centroids(self):
         """Refresh the host centroid values for a reader between steps.
@@ -562,12 +580,12 @@ class DeviceBackend:
         self._run("liban_forcing_and_update", self.n, np.int64(self.n), R(timestep),
                   np.int32(1), np.int32(do_saxpy), R(0.5), R(0.5),
                   R(d.g), R(d.minimum_allowed_height),
-                  self.use_depth, np.int32(backup_depth),
+                  self.use_depth, np.int32(backup_depth), self.carry,
                   self.stage_cv, self.xmom_cv, self.ymom_cv, self.bed_cv, self.height_cv, self.friction_cv,
                   self.stage_eu, self.xmom_eu, self.ymom_eu,
                   self.stage_siu, self.xmom_siu, self.ymom_siu,
                   self.stage_bk, self.xmom_bk, self.ymom_bk,
-                  self.depth_cv, self.depth_bk)
+                  self.depth_cv, self.depth_bk, self.depth_rem, self.rem_bk)
 
     def _protect_isolated_degenerate(self):
         """ANUGA's apply_protection_against_isolated_degenerate_timesteps, on
