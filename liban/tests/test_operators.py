@@ -194,6 +194,97 @@ def test_boundary_flux_integral_matches_legacy(method):
     assert abs(vals[0] - vals[1]) <= rel * abs(vals[0]), vals
 
 
+@pytest.mark.parametrize("mode,arg", BACKENDS)
+@pytest.mark.parametrize("method", ["rk3", "ader2"])
+def test_switch_to_a_method_without_kernels_is_refused(method, mode, arg):
+    """Such a step ran on the host arrays while the rain went to the device
+    copy: the water was booked and never arrived. Now the step is refused, and
+    going on in legacy mode, as the message says, gives legacy's answer."""
+    def start(device):
+        d = _domain()
+        _rain(d)
+        d.set_timestepping_method("rk2")
+        if device:
+            _attach(d, mode, arg)
+        for _ in d.evolve(yieldstep=5.0, finaltime=5.0):
+            pass
+        d.set_timestepping_method(method)
+        return d
+
+    def finish(d):
+        for _ in d.evolve(yieldstep=5.0, finaltime=10.0, skip_initial_step=True):
+            pass
+        return d.quantities["stage"].centroid_values
+
+    d = start(device=True)
+    booked = d.fractional_step_volume_integral
+    with pytest.raises(NotImplementedError, match=method):
+        finish(d)
+    assert d.fractional_step_volume_integral == booked
+    d.set_compute_mode("legacy")
+    np.testing.assert_allclose(finish(d), finish(start(device=False)), rtol=0, atol=_tol(mode, arg))
+
+
+def _push(domain):
+    domain.quantities["xmomentum"].explicit_update[:] += 0.01
+
+
+@pytest.mark.parametrize("mode,arg", BACKENDS)
+@pytest.mark.parametrize("change,undo,name", [
+    (lambda d: d.forcing_terms.append(_push), lambda d: d.forcing_terms.remove(_push), "_push"),
+    (lambda d: d.set_sloped_mannings_function(True), lambda d: d.set_sloped_mannings_function(False),
+     "sloped Manning"),
+], ids=["forcing term", "sloped Manning"])
+def test_unsupported_setting_changed_mid_run_is_refused(change, undo, name, mode, arg):
+    """These were looked at only when the back end was built, then ignored."""
+    def run(device, change=None):
+        d = _domain()
+        _rain(d)
+        if device:
+            _attach(d, mode, arg)
+        for _ in d.evolve(yieldstep=5.0, finaltime=5.0):
+            pass
+        if change:
+            change(d)
+        return d
+
+    def finish(d):
+        for _ in d.evolve(yieldstep=5.0, finaltime=10.0, skip_initial_step=True):
+            pass
+        return d.quantities["stage"].centroid_values
+
+    d = run(True, change)
+    with pytest.raises(NotImplementedError, match=name):
+        finish(d)
+    d.set_compute_mode("legacy")                            # one way on: the CPU
+    np.testing.assert_allclose(finish(d), finish(run(False, change)), rtol=0, atol=_tol(mode, arg))
+
+    d = run(True, change)
+    with pytest.raises(NotImplementedError, match=name):
+        finish(d)
+    undo(d)                                                 # the other: take it back
+    np.testing.assert_array_equal(finish(d), finish(run(True)))
+
+
+@pytest.mark.parametrize("method", ["rk3", "ader2"])
+def test_start_with_a_method_without_kernels_says_it_is_on_the_cpu(method):
+    def run(mode, strict=False):
+        d = _domain()
+        _rain(d)
+        d.set_timestepping_method(method)
+        d.set_compute_mode(mode, strict=strict)
+        for _ in d.evolve(yieldstep=1.0, finaltime=2.0):
+            pass
+        return d.quantities["stage"].centroid_values
+
+    with pytest.warns(UserWarning, match=f"{method}.*CPU") as seen:
+        stage = run(BACKENDS[0][0])
+    assert sum("LiBan" in str(w.message) for w in seen) == 1          # once, not every step
+    np.testing.assert_array_equal(stage, run("legacy"))
+    with pytest.raises(RuntimeError, match="strict"):
+        run(BACKENDS[0][0], strict=True)
+
+
 def test_single_precision_thin_sheets_conserve_volume():
     """fp32 on a high, rough bed: spreading thin sheets must not make water.
 
