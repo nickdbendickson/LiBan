@@ -192,6 +192,37 @@ def test_boundary_flux_integral_matches_legacy(method):
     assert abs(vals[0] - vals[1]) <= rel * abs(vals[0]), vals
 
 
+@pytest.mark.parametrize("mode,arg", BACKENDS)
+@pytest.mark.parametrize("method", ["rk3", "ader2"])
+def test_switch_to_a_method_without_kernels_is_refused(method, mode, arg):
+    """Such a step ran on the host arrays while the rain went to the device
+    copy: the water was booked and never arrived. Now the step is refused, and
+    going on in legacy mode, as the message says, gives legacy's answer."""
+    def start(device):
+        d = _domain()
+        _rain(d)
+        d.set_timestepping_method("rk2")
+        if device:
+            _attach(d, mode, arg)
+        for _ in d.evolve(yieldstep=5.0, finaltime=5.0):
+            pass
+        d.set_timestepping_method(method)
+        return d
+
+    def finish(d):
+        for _ in d.evolve(yieldstep=5.0, finaltime=10.0, skip_initial_step=True):
+            pass
+        return d.quantities["stage"].centroid_values
+
+    d = start(device=True)
+    booked = d.fractional_step_volume_integral
+    with pytest.raises(NotImplementedError, match=method):
+        finish(d)
+    assert d.fractional_step_volume_integral == booked
+    d.set_compute_mode("legacy")
+    np.testing.assert_allclose(finish(d), finish(start(device=False)), rtol=0, atol=_tol(mode, arg))
+
+
 def test_single_precision_thin_sheets_conserve_volume():
     """fp32 on a high, rough bed: spreading thin sheets must not make water.
 

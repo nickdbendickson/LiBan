@@ -6896,6 +6896,8 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
         Cost: 1 flux call + 1 extrapolation + 1 edge C-K predictor (after step 1).
         Accuracy: 2nd-order in space and time.
         """
+        self._liban_refuse_host_step()
+
         # GPU mode: use C loop (faster) or Python-orchestrated GPU loop
         if self.multiprocessor_mode == MULTIPROCESSOR_GPU and self.gpu_interface is not None:
             if self.use_c_rk_loop:
@@ -7932,6 +7934,19 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
             exchange_ghosts(gpu_dom)
 
 
+    def _liban_refuse_host_step(self):
+        """LiBan: stop a step the device back end has no kernels for.
+
+        Once the back end is built the state and the rain live on the device. A
+        step on the host arrays would leave the fractional-step operators adding
+        their water to a device copy that is never read again.
+        """
+        if getattr(self, '_liban_backend', None) is not None:
+            raise NotImplementedError(
+                f"LiBan: this run is on the {self._liban_backend_name!r} back end, which has no "
+                f"{self.get_timestepping_method()!r} time step (euler, rk2). Set one of those, or "
+                "call set_compute_mode('legacy') at a yield to continue on the CPU.")
+
     def evolve_one_rk3_step(self, yieldstep, finaltime):
         """One 3rd order RK timestep
         Q^(1) = 3/4 Q^n + 1/4 E(h)^2 Q^n  (at time t^n + h/2)
@@ -7940,6 +7955,8 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
         Does not assume that centroid values have been extrapolated to
         vertices and edges
         """
+
+        self._liban_refuse_host_step()
 
         # GPU mode: use C RK loop (faster) or Python-orchestrated GPU loop.
         # Fall back to the Python-orchestrated loop when a Python-evaluated
