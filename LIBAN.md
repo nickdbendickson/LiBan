@@ -6,7 +6,16 @@ It keeps ANUGA's Python API so existing ANUGA scripts can run on it.
 
 Status: phases 1-7 built. OpenCL (fp64 or fp32) and Metal (fp32) run the whole DE step on the GPU.
 Rain and extraction (`Rate_operator`) run on the GPU; inlets and culverts run ANUGA's own code on
-just their cells; other operators fall back to a full copy of the mesh (`liban/_operators.py`).
+just their cells; other operators, and gridded rain (`Raster_rate_operator`, `ARR_rate_operator`),
+fall back to a full copy of the mesh every step (`liban/_operators.py`).
+
+Known limits of a GPU run:
+
+- A rate, inflow or boundary function that reads the model's own depth or stage sees the values of
+  the last yield, not of the last step.
+- Single precision (Metal, and OpenCL with `single`) loses or over-counts very light rain on deep
+  water, because one step's rain is smaller than the rounding of the depth. Use double precision
+  or `'legacy'` for that.
 
 ## Plan
 
