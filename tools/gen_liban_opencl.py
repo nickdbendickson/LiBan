@@ -209,12 +209,12 @@ __kernel void liban_compute_fluxes(
 __kernel void liban_forcing_and_update(
     const anuga_int n, const double timestep, const int apply_manning, const int do_saxpy,
     const double a, const double b, const double g, const double minimum_allowed_height,
-    const int use_depth, const int backup_depth,
+    const int use_depth, const int backup_depth, const int carry,
     {G}stage_cv, {G}xmom_cv, {G}ymom_cv, {G}bed_cv, {G}height_cv, {G}friction_cv,
     {G}stage_eu, {G}xmom_eu, {G}ymom_eu,
     {G}stage_siu, {G}xmom_siu, {G}ymom_siu,
     {G}stage_bk, {G}xmom_bk, {G}ymom_bk,
-    {G}depth_cv, {G}depth_bk)
+    {G}depth_cv, {G}depth_bk, {G}depth_rem, {G}rem_bk)
 {{
     const anuga_int q = get_global_id(0);
     if (q >= n) return;
@@ -231,15 +231,40 @@ __kernel void liban_forcing_and_update(
     {{{upd}}}
     if (use_depth) {{
         double h = depth_old;
+        double rem = 0.0;
         if (backup_depth) depth_bk[q] = h;
-        h = h + timestep * stage_eu[q];
-        if (do_saxpy) h = a * h + b * depth_bk[q];
+        if (carry) {{
+            /* The same update, keeping what each addition drops to rounding in
+               depth_rem for the next one (Knuth's TwoSum: exact without fast
+               math). Light rain on deep water is smaller than that rounding,
+               both where it lands and where it spreads to. */
+            rem = depth_rem[q];
+            if (backup_depth) rem_bk[q] = rem;
+            double add = timestep * stage_eu[q] + rem;
+            double sum = h + add;
+            double got = sum - h;
+            rem = (h - (sum - got)) + (add - got);
+            h = sum;
+            if (do_saxpy) {{
+                h = a * h;
+                add = b * depth_bk[q];
+                sum = h + add;
+                got = sum - h;
+                rem = ((h - (sum - got)) + (add - got)) + (a * rem + b * rem_bk[q]);
+                h = sum;
+            }}
+        }} else {{
+            h = h + timestep * stage_eu[q];
+            if (do_saxpy) h = a * h + b * depth_bk[q];
+        }}
         if (h < 0.0) {{
             h = 0.0;
+            rem = 0.0;
             xmom_cv[q] = 0.0;
             ymom_cv[q] = 0.0;
         }}
         depth_cv[q] = h;
+        if (carry) depth_rem[q] = rem;
         stage_cv[q] = bed_cv[q] + h;
         height_cv[q] = h;
     }}
@@ -452,13 +477,16 @@ __kernel void liban_bdry_values(
 // is one scalar, or per cell from a full-domain array. A negative rate removes
 // at most the water there and scales the momentum with the depth. influx[k]
 // (the volume added at cell k) is written only when the host needs it.
+// Single precision (use_depth): what rounding drops from the new depth is kept in
+// depth_rem for the next addition, as in liban_forcing_and_update.
 __kernel void liban_rate_operator(
     const int num_indices, const double ft, const double rate_scalar,
     const int have_array, const int want_influx, const int use_depth,
     __global const int *indices, __global const double *rate_array,
     __global const double *areas,
     __global double *stage_cv, __global double *xmom_cv, __global double *ymom_cv,
-    __global const double *bed_cv, __global double *influx, __global double *depth_cv)
+    __global const double *bed_cv, __global double *influx, __global double *depth_cv,
+    __global double *depth_rem)
 {
     const int k = get_global_id(0);
     if (k >= num_indices) return;
@@ -474,8 +502,17 @@ __kernel void liban_rate_operator(
         ymom_cv[i] *= scale_factor;
     }
     if (use_depth) {
-        depth_cv[i] = height + actual_rate;
-        stage_cv[i] = bed_cv[i] + depth_cv[i];
+        double add = actual_rate + depth_rem[i];
+        double h = height + add;
+        double got = h - height;
+        double rem = (height - (h - got)) + (add - got);   /* exact: Knuth's TwoSum */
+        if (h < 0.0) {                    /* an earlier step rounded up: still owed */
+            rem += h;
+            h = 0.0;
+        }
+        depth_cv[i] = h;
+        depth_rem[i] = rem;
+        stage_cv[i] = bed_cv[i] + h;
     } else {
         stage_cv[i] += actual_rate;
     }

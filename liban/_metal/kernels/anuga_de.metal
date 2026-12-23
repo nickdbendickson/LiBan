@@ -1648,6 +1648,7 @@ struct liban_forcing_and_update_params {
     REAL minimum_allowed_height;
     int use_depth;
     int backup_depth;
+    int carry;
 };
 kernel void liban_forcing_and_update(
     constant liban_forcing_and_update_params& _p LIBAN_ATTR(buffer(0)),
@@ -1668,6 +1669,8 @@ kernel void liban_forcing_and_update(
     device REAL *_b_ymom_bk LIBAN_ATTR(buffer(15)),
     device REAL *_b_depth_cv LIBAN_ATTR(buffer(16)),
     device REAL *_b_depth_bk LIBAN_ATTR(buffer(17)),
+    device REAL *_b_depth_rem LIBAN_ATTR(buffer(18)),
+    device REAL *_b_rem_bk LIBAN_ATTR(buffer(19)),
     uint _gid LIBAN_ATTR(thread_position_in_grid))
 {
     const anuga_int n = _p.n;
@@ -1680,6 +1683,7 @@ kernel void liban_forcing_and_update(
     const REAL minimum_allowed_height = _p.minimum_allowed_height;
     const int use_depth = _p.use_depth;
     const int backup_depth = _p.backup_depth;
+    const int carry = _p.carry;
     device REAL * restrict stage_cv = _b_stage_cv;
     device REAL * restrict xmom_cv = _b_xmom_cv;
     device REAL * restrict ymom_cv = _b_ymom_cv;
@@ -1697,6 +1701,8 @@ kernel void liban_forcing_and_update(
     device REAL * restrict ymom_bk = _b_ymom_bk;
     device REAL * restrict depth_cv = _b_depth_cv;
     device REAL * restrict depth_bk = _b_depth_bk;
+    device REAL * restrict depth_rem = _b_depth_rem;
+    device REAL * restrict rem_bk = _b_rem_bk;
 
     const anuga_int q = _gid;
     if (q >= n) return;
@@ -1737,15 +1743,40 @@ kernel void liban_forcing_and_update(
     }
     if (use_depth) {
         REAL h = depth_old;
+        REAL rem = 0.0f;
         if (backup_depth) depth_bk[q] = h;
-        h = h + timestep * stage_eu[q];
-        if (do_saxpy) h = a * h + b * depth_bk[q];
+        if (carry) {
+            /* The same update, keeping what each addition drops to rounding in
+               depth_rem for the next one (Knuth's TwoSum: exact without fast
+               math). Light rain on deep water is smaller than that rounding,
+               both where it lands and where it spreads to. */
+            rem = depth_rem[q];
+            if (backup_depth) rem_bk[q] = rem;
+            REAL add = timestep * stage_eu[q] + rem;
+            REAL sum = h + add;
+            REAL got = sum - h;
+            rem = (h - (sum - got)) + (add - got);
+            h = sum;
+            if (do_saxpy) {
+                h = a * h;
+                add = b * depth_bk[q];
+                sum = h + add;
+                got = sum - h;
+                rem = ((h - (sum - got)) + (add - got)) + (a * rem + b * rem_bk[q]);
+                h = sum;
+            }
+        } else {
+            h = h + timestep * stage_eu[q];
+            if (do_saxpy) h = a * h + b * depth_bk[q];
+        }
         if (h < 0.0f) {
             h = 0.0f;
+            rem = 0.0f;
             xmom_cv[q] = 0.0f;
             ymom_cv[q] = 0.0f;
         }
         depth_cv[q] = h;
+        if (carry) depth_rem[q] = rem;
         stage_cv[q] = bed_cv[q] + h;
         height_cv[q] = h;
     }
@@ -2031,6 +2062,8 @@ kernel void liban_bdry_values(
 // is one scalar, or per cell from a full-domain array. A negative rate removes
 // at most the water there and scales the momentum with the depth. influx[k]
 // (the volume added at cell k) is written only when the host needs it.
+// Single precision (use_depth): what rounding drops from the new depth is kept in
+// depth_rem for the next addition, as in liban_forcing_and_update.
 struct liban_rate_operator_params {
     int num_indices;
     REAL ft;
@@ -2050,6 +2083,7 @@ kernel void liban_rate_operator(
     device const REAL *_b_bed_cv LIBAN_ATTR(buffer(7)),
     device REAL *_b_influx LIBAN_ATTR(buffer(8)),
     device REAL *_b_depth_cv LIBAN_ATTR(buffer(9)),
+    device REAL *_b_depth_rem LIBAN_ATTR(buffer(10)),
     uint _gid LIBAN_ATTR(thread_position_in_grid))
 {
     const int num_indices = _p.num_indices;
@@ -2067,6 +2101,7 @@ kernel void liban_rate_operator(
     device const REAL * bed_cv = _b_bed_cv;
     device REAL * influx = _b_influx;
     device REAL * depth_cv = _b_depth_cv;
+    device REAL * depth_rem = _b_depth_rem;
 
     const int k = _gid;
     if (k >= num_indices) return;
@@ -2082,8 +2117,17 @@ kernel void liban_rate_operator(
         ymom_cv[i] *= scale_factor;
     }
     if (use_depth) {
-        depth_cv[i] = height + actual_rate;
-        stage_cv[i] = bed_cv[i] + depth_cv[i];
+        REAL add = actual_rate + depth_rem[i];
+        REAL h = height + add;
+        REAL got = h - height;
+        REAL rem = (height - (h - got)) + (add - got);   /* exact: Knuth's TwoSum */
+        if (h < 0.0f) {                    /* an earlier step rounded up: still owed */
+            rem += h;
+            h = 0.0f;
+        }
+        depth_cv[i] = h;
+        depth_rem[i] = rem;
+        stage_cv[i] = bed_cv[i] + h;
     } else {
         stage_cv[i] += actual_rate;
     }
@@ -2254,7 +2298,7 @@ extern "C" void emu_liban_compute_fluxes(const void *p, void **b, uint n) {
     for (uint i = 0; i < n; i++) liban_compute_fluxes(*(const liban_compute_fluxes_params *)p, (device REAL *)b[0], (device REAL *)b[1], (device REAL *)b[2], (device REAL *)b[3], (device REAL *)b[4], (device REAL *)b[5], (device REAL *)b[6], (device REAL *)b[7], (device REAL *)b[8], (device REAL *)b[9], (device REAL *)b[10], (device REAL *)b[11], (device REAL *)b[12], (device REAL *)b[13], (device const anuga_int *)b[14], (device const anuga_int *)b[15], (device const REAL *)b[16], (device const REAL *)b[17], (device const REAL *)b[18], (device const REAL *)b[19], (device REAL *)b[20], (device const anuga_int *)b[21], (device const anuga_int *)b[22], (device const anuga_int *)b[23], (device REAL *)b[24], (device const anuga_int *)b[25], (device REAL *)b[26], (device REAL *)b[27], (device REAL *)b[28], i);
 }
 extern "C" void emu_liban_forcing_and_update(const void *p, void **b, uint n) {
-    for (uint i = 0; i < n; i++) liban_forcing_and_update(*(const liban_forcing_and_update_params *)p, (device REAL *)b[0], (device REAL *)b[1], (device REAL *)b[2], (device REAL *)b[3], (device REAL *)b[4], (device REAL *)b[5], (device REAL *)b[6], (device REAL *)b[7], (device REAL *)b[8], (device REAL *)b[9], (device REAL *)b[10], (device REAL *)b[11], (device REAL *)b[12], (device REAL *)b[13], (device REAL *)b[14], (device REAL *)b[15], (device REAL *)b[16], i);
+    for (uint i = 0; i < n; i++) liban_forcing_and_update(*(const liban_forcing_and_update_params *)p, (device REAL *)b[0], (device REAL *)b[1], (device REAL *)b[2], (device REAL *)b[3], (device REAL *)b[4], (device REAL *)b[5], (device REAL *)b[6], (device REAL *)b[7], (device REAL *)b[8], (device REAL *)b[9], (device REAL *)b[10], (device REAL *)b[11], (device REAL *)b[12], (device REAL *)b[13], (device REAL *)b[14], (device REAL *)b[15], (device REAL *)b[16], (device REAL *)b[17], (device REAL *)b[18], i);
 }
 extern "C" void emu_liban_bdry_reflective(const void *p, void **b, uint n) {
     for (uint i = 0; i < n; i++) liban_bdry_reflective(*(const liban_bdry_reflective_params *)p, (device const int *)b[0], (device const int *)b[1], (device const int *)b[2], (device const REAL *)b[3], (device const REAL *)b[4], (device const REAL *)b[5], (device const REAL *)b[6], (device const REAL *)b[7], (device const REAL *)b[8], (device REAL *)b[9], (device REAL *)b[10], (device REAL *)b[11], (device REAL *)b[12], (device REAL *)b[13], i);
@@ -2269,7 +2313,7 @@ extern "C" void emu_liban_bdry_values(const void *p, void **b, uint n) {
     for (uint i = 0; i < n; i++) liban_bdry_values(*(const liban_bdry_values_params *)p, (device const int *)b[0], (device const int *)b[1], (device const int *)b[2], (device const REAL *)b[3], (device const REAL *)b[4], (device const REAL *)b[5], (device const REAL *)b[6], (device const REAL *)b[7], (device REAL *)b[8], (device REAL *)b[9], (device REAL *)b[10], (device REAL *)b[11], (device REAL *)b[12], i);
 }
 extern "C" void emu_liban_rate_operator(const void *p, void **b, uint n) {
-    for (uint i = 0; i < n; i++) liban_rate_operator(*(const liban_rate_operator_params *)p, (device const int *)b[0], (device const REAL *)b[1], (device const REAL *)b[2], (device REAL *)b[3], (device REAL *)b[4], (device REAL *)b[5], (device const REAL *)b[6], (device REAL *)b[7], (device REAL *)b[8], i);
+    for (uint i = 0; i < n; i++) liban_rate_operator(*(const liban_rate_operator_params *)p, (device const int *)b[0], (device const REAL *)b[1], (device const REAL *)b[2], (device REAL *)b[3], (device REAL *)b[4], (device REAL *)b[5], (device const REAL *)b[6], (device REAL *)b[7], (device REAL *)b[8], (device REAL *)b[9], i);
 }
 extern "C" void emu_liban_envelope(const void *p, void **b, uint n) {
     for (uint i = 0; i < n; i++) liban_envelope(*(const liban_envelope_params *)p, (device const REAL *)b[0], (device const REAL *)b[1], (device const REAL *)b[2], (device const REAL *)b[3], (device const REAL *)b[4], (device REAL *)b[5], (device REAL *)b[6], (device REAL *)b[7], (device REAL *)b[8], i);

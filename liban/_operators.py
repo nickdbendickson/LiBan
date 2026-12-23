@@ -174,13 +174,15 @@ class OperatorRunner:
         if self.fp.size > FOOTPRINT_MAX_SHARE * n:
             self.full = True
         self.plan = plan
+        if self.full or self.fp.size or any(k == DEVICE_RATE for _, k in plan):
+            self.b.carry_depth()        # an operator that may add or move water
         self.fp_bufs = None
         if not self.full and self.fp.size:
             b = self.b
             m = self.fp.size
             self.fp_idx = b._buf(self.fp, False)
             self.fp_bufs = [b._zeros(m) for _ in range(3)]
-            self.fp_stage = b._zeros(m)
+            self.fp_stage, self.fp_rem = b._zeros(m), b._zeros(m)
             self.fp_host = [np.empty(m, dtype=b.real) for _ in range(3)]
 
     def describe(self):
@@ -244,7 +246,12 @@ class OperatorRunner:
             if not is_stage:
                 vals = host.astype(np.float64)
             elif b.use_depth:
-                vals = bed + host.astype(np.float64)
+                depth = host.astype(np.float64)
+                if b.carry:
+                    b._run("liban_gather", m, np.int32(m), self.fp_idx, b.depth_rem, self.fp_rem)
+                    b._read(self.fp_rem, host)
+                    depth = np.maximum(depth + host.astype(np.float64), 0.0)
+                vals = bed + depth
             else:
                 vals = b._stage_to_host(host, self.fp)
             qty.centroid_values[self.fp] = vals
@@ -258,8 +265,12 @@ class OperatorRunner:
         stage = np.asarray(q["stage"].centroid_values[self.fp], dtype=np.float64)
         if b.use_depth:
             depth = np.maximum(stage - q["elevation"].centroid_values[self.fp], 0.0)
-            b._write(self.fp_bufs[0], b._real(depth))
+            depth_dev = b._real(depth)
+            b._write(self.fp_bufs[0], depth_dev)
             b._run("liban_scatter", m, np.int32(m), self.fp_idx, self.fp_bufs[0], b.depth_cv)
+            if b.carry:
+                b._write(self.fp_rem, b._real(depth - depth_dev))
+                b._run("liban_scatter", m, np.int32(m), self.fp_idx, self.fp_rem, b.depth_rem)
             b._write(self.fp_stage, b._real(b._bed_dev64[self.fp] + depth))
             b._run("liban_scatter", m, np.int32(m), self.fp_idx, self.fp_stage, b.stage_cv)
         else:
@@ -376,7 +387,7 @@ class OperatorRunner:
         b._run("liban_rate_operator", st["m"], st["m"], R(ft), R(rate_scalar),
                np.int32(have_array), np.int32(negative), b.use_depth,
                st["idx"], st["rate"], st["areas"],
-               b.stage_cv, b.xmom_cv, b.ymom_cv, b.bed_cv, st["influx"], b.depth_cv)
+               b.stage_cv, b.xmom_cv, b.ymom_cv, b.bed_cv, st["influx"], b.depth_cv, b.depth_rem)
         # Volume added, in double on the host: exact for a positive rate; a
         # negative one is clamped per cell, so sum what the kernel added.
         if negative:
