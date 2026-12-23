@@ -6009,6 +6009,15 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
                 self._liban_backend = MetalBackend(self, verbose=getattr(self, 'verbose', False))
             else:
                 raise ValueError(f"LiBan: unknown back end {self._liban_backend_name!r}")
+        elif self._liban_backend.host_dirty:
+            # After a yield the caller may have changed a setting (a forcing term,
+            # sloped Manning, a boundary): the device would ignore it without a word.
+            try:
+                self._liban_backend._check_supported()
+            except NotImplementedError as e:
+                raise NotImplementedError(
+                    f"{e}. Undo the change, or call set_compute_mode('legacy') at a yield "
+                    "to continue on the CPU.") from None
         return self._liban_backend
 
     def _prepare_yield(self):
@@ -6896,7 +6905,7 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
         Cost: 1 flux call + 1 extrapolation + 1 edge C-K predictor (after step 1).
         Accuracy: 2nd-order in space and time.
         """
-        self._liban_refuse_host_step()
+        self._liban_host_step()
 
         # GPU mode: use C loop (faster) or Python-orchestrated GPU loop
         if self.multiprocessor_mode == MULTIPROCESSOR_GPU and self.gpu_interface is not None:
@@ -7934,18 +7943,30 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
             exchange_ghosts(gpu_dom)
 
 
-    def _liban_refuse_host_step(self):
-        """LiBan: stop a step the device back end has no kernels for.
+    def _liban_host_step(self):
+        """LiBan: called before a step the device back ends have no kernels for.
 
-        Once the back end is built the state and the rain live on the device. A
-        step on the host arrays would leave the fractional-step operators adding
-        their water to a device copy that is never read again.
+        A run that has not used the device yet takes the step on the CPU and says
+        so (strict mode refuses, as for the other fallbacks). Once the back end is
+        built the state and the rain live on the device: a step on the host arrays
+        would leave the fractional-step operators adding their water to a device
+        copy that is never read again, so it is refused.
         """
-        if getattr(self, '_liban_backend', None) is not None:
+        name = getattr(self, '_liban_backend_name', None)
+        if not name:
+            return
+        method = self.get_timestepping_method()
+        why = f"LiBan: the {name!r} back end has no {method!r} time step (euler, rk2)"
+        if self._liban_backend is not None:
             raise NotImplementedError(
-                f"LiBan: this run is on the {self._liban_backend_name!r} back end, which has no "
-                f"{self.get_timestepping_method()!r} time step (euler, rk2). Set one of those, or "
-                "call set_compute_mode('legacy') at a yield to continue on the CPU.")
+                f"{why}. Set one of those, or call set_compute_mode('legacy') at a yield "
+                "to continue on the CPU.")
+        if getattr(self, 'compute_mode_strict', False):
+            raise RuntimeError(f"{why} (strict mode: refusing to run on the CPU)")
+        if getattr(self, '_liban_cpu_warned', None) != method:
+            import warnings
+            warnings.warn(f"{why}: these steps run on the CPU.", stacklevel=2)
+            self._liban_cpu_warned = method
 
     def evolve_one_rk3_step(self, yieldstep, finaltime):
         """One 3rd order RK timestep
@@ -7956,7 +7977,7 @@ A sediment fraction is a tracer -- so it is transported by the machinery of
         vertices and edges
         """
 
-        self._liban_refuse_host_step()
+        self._liban_host_step()
 
         # GPU mode: use C RK loop (faster) or Python-orchestrated GPU loop.
         # Fall back to the Python-orchestrated loop when a Python-evaluated
