@@ -47,6 +47,37 @@ def _i32(a):
     return np.ascontiguousarray(a, dtype=np.int32).ravel()
 
 
+def isolated_degenerate_cells(max_speed):
+    """Cells ANUGA's isolated-degenerate-timestep protection damps.
+
+    The test of ``Domain.apply_protection_against_isolated_degenerate_timesteps``:
+    nothing while the top speed is under 10 m/s; otherwise a 10-bin histogram
+    of the cell speeds whose bins 4-8 are empty while the top bin is not marks
+    the cells in the top bin (isolated racing triangles) to have their
+    momentum zeroed.
+
+    Parameters
+    ----------
+    max_speed : ndarray
+        Per-cell maximum wave speed of the step (``domain.max_speed``).
+
+    Returns
+    -------
+    ndarray
+        int32 cell indices; empty when nothing is to be done.
+    """
+    speed = np.asarray(max_speed, dtype=np.float64).ravel()
+    none = np.zeros(0, dtype=np.int32)
+    if speed.size == 0 or float(np.max(speed)) < 10.0:
+        return none
+    from anuga.utilities.numerical_tools import create_bins, histogram
+    bins = create_bins(speed, 10)
+    hist = histogram(speed, bins)
+    if len(hist) > 1 and hist[-1] > 0 and hist[4] == hist[5] == hist[6] == hist[7] == hist[8] == 0:
+        return np.flatnonzero(speed > bins[-1]).astype(np.int32)
+    return none
+
+
 class DeviceBackend:
     """Device copy of one ANUGA domain plus the step loop that runs on it."""
 
@@ -64,6 +95,10 @@ class DeviceBackend:
         self._init_boundaries()
         self.upload_state()
         self.host_dirty = False
+        # The domain's boundary values are newer than the device's: true at the
+        # start, and again whenever Domain.update_boundary() has run (evolve()
+        # calls it at its start and at yields). See _upload_boundary_values.
+        self.host_boundary_new = True
         if verbose:
             print(f"{self.LABEL}: {self.device_label}, "
                   f"{self.precision}, {self.n} triangles, {self.nb} boundary edges"
@@ -80,7 +115,7 @@ class DeviceBackend:
         return np.ascontiguousarray(a, dtype=self.idx_dtype).ravel()
 
     # ------------------------------------------------------------------ setup
-    def _check_supported(self):
+    def _check_boundaries_supported(self):
         d = self.domain
         bad = sorted({B.__class__.__name__ for B in d.boundary_map.values()
                       if B is not None and boundary_group(B) is None})
@@ -88,6 +123,10 @@ class DeviceBackend:
             raise NotImplementedError(f"{self.LABEL}: boundary types not on the device yet: {bad}. "
                                       f"Supported: {list(SUPPORTED_BOUNDARIES)}, or a class with "
                                       f"liban_kind in {list(DEVICE_BOUNDARY_KINDS)}")
+
+    def _check_supported(self):
+        d = self.domain
+        self._check_boundaries_supported()
         method = d.get_timestepping_method()
         if method not in ("euler", "rk2"):
             raise NotImplementedError(f"{self.LABEL}: timestepping {method!r} not supported yet (euler, rk2)")
@@ -143,7 +182,6 @@ class DeviceBackend:
         self.neighbour_edges = B(I(d.neighbour_edges), False)
         self.surrogate_neighbours = B(I(d.surrogate_neighbours), False)
         self.number_of_boundaries = B(I(d.number_of_boundaries), False)
-        self.boundary_limit_mask = B(I(d.boundary_limit_mask), False)
         tff = getattr(d, "tri_full_flag", None)
         self.have_tff = np.int32(tff is not None)
         self.tri_full_flag = B(I(tff if tff is not None else np.ones(n)), False)
@@ -189,9 +227,33 @@ class DeviceBackend:
         self._bflux_pending = None
         self.global_size = ((n + LOCAL_SIZE - 1) // LOCAL_SIZE) * LOCAL_SIZE
 
-    def _init_boundaries(self):
-        """Per-type edge lists, in boundary_map order as ANUGA's gpu_ext builds them."""
+    def _boundary_snapshot(self):
+        """What the device boundary set-up was built from: the boundary object
+        of every tag (by identity) and the transmissive flavour."""
         d = self.domain
+        return (tuple((tag, Bo) for tag, Bo in d.boundary_map.items()),
+                bool(getattr(d, "centroid_transmissive_bc", False)))
+
+    def _boundaries_changed(self):
+        tags, cen = self._boundary_snapshot()
+        old_tags, old_cen = self._bmap
+        if cen != old_cen or len(tags) != len(old_tags):
+            return True
+        return any(t != ot or Bo is not oBo for (t, Bo), (ot, oBo) in zip(tags, old_tags))
+
+    def _init_boundaries(self):
+        """Per-type edge lists, in boundary_map order as ANUGA's gpu_ext builds them.
+
+        Called again from ``_begin_step`` when ``domain.set_boundary()`` has
+        changed the map since (a new boundary kind on a tag, or a new Time or
+        Dirichlet object): ANUGA legacy applies the new boundary at the next
+        step, so the device must too.
+        """
+        d = self.domain
+        self._bmap = self._boundary_snapshot()
+        # Which edges the limiter treats as prescribed (set_boundary rebuilds it
+        # from the boundary classes' limiter_prescribes).
+        self.boundary_limit_mask = self._buf(self._idx(d.boundary_limit_mask), False)
         groups = {name: [] for name in SUPPORTED_BOUNDARIES + DEVICE_BOUNDARY_KINDS}
         self.outflow_objs = []          # (boundary object, number of its edges), in order
         for tag, Bo in d.boundary_map.items():
@@ -232,25 +294,71 @@ class DeviceBackend:
             vals = [self._zeros(m), self._zeros(m), self._zeros(m)]
             host = [np.zeros(m, dtype=self.real), np.zeros(m, dtype=self.real), np.zeros(m, dtype=self.real)]
             self.value_sets.append((name, objs, vals, host))
-        self._push_boundary_values(force=True)
+        self._dirichlet_pushed = None
+        self._push_boundary_values()
 
-    def _push_boundary_values(self, force=False):
+    def _push_boundary_values(self):
+        """Dirichlet and Time values -> device, before each substep's boundaries.
+
+        ANUGA legacy reads a Dirichlet object's values every step, so a script
+        may raise a tailwater by changing the object it already set, with or
+        without another set_boundary(). They seldom do change, so they are
+        written only when they differ from the last ones pushed.
+        """
         # Component 0 is stage, so it rides the datum; 1/2 are momenta (datum-free).
         for name, objs, bufs, host in self.value_sets:
-            if name == "Dirichlet_boundary" and not force:
-                continue
+            if name == "Dirichlet_boundary":
+                values = [tuple(float(x) for x in Bo.dirichlet_values[:3]) for Bo, _ in objs]
+                if values == self._dirichlet_pushed:
+                    continue
+                self._dirichlet_pushed = values
+            else:
+                # Copied at the call: two functions may fill and return one array.
+                values = [tuple(float(x) for x in Bo.get_boundary_values()[:3]) for Bo, _ in objs]
             i = 0
-            for Bo, ne in objs:
-                if name == "Dirichlet_boundary":
-                    v = Bo.dirichlet_values
-                else:
-                    v = Bo.get_boundary_values()
+            for (_, ne), v in zip(objs, values):
                 host[0][i:i + ne] = self.real(float(v[0]) - self.Z0)
                 host[1][i:i + ne] = self.real(float(v[1]))
                 host[2][i:i + ne] = self.real(float(v[2]))
                 i += ne
             for j in range(3):
                 self._write(bufs[j], host[j])
+
+    def _upload_boundary_values(self):
+        """The domain's boundary values -> device, when the domain's are the newer.
+
+        The limiter reads the values on prescribed edges before the step's own
+        boundary kernels write them, and nothing else writes the edges of a tag
+        mapped to None. So the device must start from what ANUGA evaluated at
+        the start of evolve() or at the yield, or from what a host operator left.
+        Between those the device's are the newer ones, and the domain gets them
+        back in sync_from_device().
+        """
+        if self.nb:
+            for buf, values, shift in self._boundary_values():
+                self._write(buf, self._real(np.asarray(values, dtype=np.float64) - shift))
+        self.host_boundary_new = False
+
+    def _boundary_values(self):
+        """(device buffer, the domain's array, datum) of each conserved quantity."""
+        q = self.domain.quantities
+        return ((self.stage_bv, q["stage"].boundary_values, self.Z0),
+                (self.xmom_bv, q["xmomentum"].boundary_values, 0.0),
+                (self.ymom_bv, q["ymomentum"].boundary_values, 0.0))
+
+    def _read_boundary_values(self):
+        """The last substep's boundary values -> the domain, as legacy leaves them.
+
+        At a yield ANUGA extrapolates to the edges with them before it updates
+        them, and it never updates a tag mapped to None: that one keeps the
+        values it had when it was switched.
+        """
+        if self.host_boundary_new or not self.nb:
+            return          # the domain's are the newer ones
+        out = np.empty(self.nb, dtype=self.real)
+        for buf, values, shift in self._boundary_values():
+            self._read(buf, out)
+            values[:] = out.astype(np.float64) + shift
 
     # ---------------------------------------------------------- host <-> device
     def upload_state(self):
@@ -290,13 +398,8 @@ class DeviceBackend:
             bed, bed_dev = bed[idx], bed_dev[idx]
         return bed + (np.asarray(stage_dev, dtype=np.float64) - bed_dev)
 
-    def sync_from_device(self):
-        """Device centroid values -> host quantities (yields, host operators)."""
-        if self.host_dirty:
-            # The host copy is already the newer one (synced, maybe changed by
-            # an operator, and the device has not stepped since): keep it.
-            return
-        self._settle_bflux()
+    def _read_centroids(self):
+        """Device stage, momenta and height -> the host centroid arrays."""
         q = self.domain.quantities
         for buf, name in ((self.stage_cv, "stage"), (self.xmom_cv, "xmomentum"),
                           (self.ymom_cv, "ymomentum"), (self.height_cv, "height")):
@@ -314,6 +417,30 @@ class DeviceBackend:
             else:
                 vals = out.astype(np.float64)
             q[name].centroid_values[:] = vals
+
+    def pull_centroids(self):
+        """Refresh the host centroid values for a reader between steps.
+
+        ANUGA's evolve loop reads the host centroids after every step when
+        quantities are monitored (``update_extrema``); a yield is the only
+        other time they come back. Unlike :meth:`sync_from_device` this does
+        not make the host the newer copy, so nothing is re-uploaded before the
+        next step: the reader may look, not change.
+        """
+        if self.host_dirty:
+            return          # the host is already the current copy
+        self._read_centroids()
+        self._finish()
+
+    def sync_from_device(self):
+        """Device centroid values -> host quantities (yields, host operators)."""
+        if self.host_dirty:
+            # The host copy is already the newer one (synced, maybe changed by
+            # an operator, and the device has not stepped since): keep it.
+            return
+        self._settle_bflux()
+        self._read_centroids()
+        self._read_boundary_values()
         if getattr(self.domain, "max_speed", None) is not None:
             out = np.empty(self.n, dtype=self.real)
             self._read(self.max_speed, out)
@@ -442,6 +569,51 @@ class DeviceBackend:
                   self.stage_bk, self.xmom_bk, self.ymom_bk,
                   self.depth_cv, self.depth_bk)
 
+    def _protect_isolated_degenerate(self):
+        """ANUGA's apply_protection_against_isolated_degenerate_timesteps, on
+        the device state: the step's max speeds come back, the cells its
+        histogram test marks have their momentum zeroed before the update.
+        Off by default (``domain.protect_against_isolated_degenerate_timesteps``);
+        on, it costs one n-float read per step.
+
+        Legacy computes the Manning term (compute_forcing_terms) before it
+        zeroes the momentum, while here the fused update kernel computes it
+        after, from the zeroed momentum. The results are the same: legacy's
+        ``Quantity.update`` divides the semi-implicit update by the current
+        centroid value, which is zero, so its friction term drops out of the
+        protected cell too and both leave ``dt * explicit_update`` (see
+        test_timestep_safeguards.test_protection_firing_matches_legacy)."""
+        d = self.domain
+        if not getattr(d, "protect_against_isolated_degenerate_timesteps", False):
+            return
+        speed = np.empty(self.n, dtype=self.real)
+        self._read(self.max_speed, speed)
+        cells = isolated_degenerate_cells(speed)
+        if cells.size == 0:
+            return
+        m = np.int32(cells.size)
+        idx = self._buf(cells, False)
+        zeros = self._zeros(cells.size)
+        for buf in (self.xmom_cv, self.ymom_cv, self.max_speed):
+            self._run("liban_scatter", m, m, idx, zeros, buf)
+        if getattr(d, "max_speed", None) is not None:
+            d.max_speed[cells] = 0.0
+
+    def _too_small_timestep(self, timestep):
+        """ANUGA's stop on a degenerate time step (shallow_water_domain.update_timestep)."""
+        import anuga.utilities.log as log
+        d = self.domain
+        msg = "WARNING: Too small timestep %.16f reached " % timestep
+        msg += "even after %d steps of 1 order scheme" % d.max_smallsteps
+        log.info(msg)
+        # The statistics read the host arrays: bring the step's state back first.
+        try:
+            self.sync_from_device()
+            log.info(d.timestepping_statistics(track_speeds=True))
+        except Exception as e:  # the stop itself must still be reported
+            log.debug("timestepping statistics not available: %s" % e)
+        raise Exception(msg)
+
     def _choose_timestep(self, local_dt, yieldstep, finaltime):
         d = self.domain
         max_timestep = d._get_max_timestep_to_output_times(yieldstep, finaltime)
@@ -451,17 +623,29 @@ class DeviceBackend:
         else:
             timestep = d.CFL * local_dt
             recorded = min(timestep, d.evolve_max_timestep)
-        if timestep > max_timestep:
-            timestep = max_timestep
         d.recorded_max_timestep = max(recorded, d.recorded_max_timestep)
         d.recorded_min_timestep = min(recorded, d.recorded_min_timestep)
         d.flux_timestep = local_dt
+        if recorded < d.evolve_min_timestep:
+            # A degenerate mesh or state (a zero cell time step) would
+            # otherwise leave evolve() stepping forever without advancing.
+            self._too_small_timestep(recorded)
+        if timestep > max_timestep:
+            timestep = max_timestep
         return timestep
 
     # ------------------------------------------------------------- the steps
     def _begin_step(self):
         if self.host_dirty:
             self.upload_state()
+        if self.host_boundary_new:
+            self._upload_boundary_values()
+        if self._boundaries_changed():
+            # domain.set_boundary() since the last step: rebuild the edge
+            # lists and value sets from the new map (and refuse a kind the
+            # device has no kernel for, as at construction).
+            self._check_boundaries_supported()
+            self._init_boundaries()
         self._push_boundary_values()
 
     def evolve_one_euler_step(self, yieldstep, finaltime):
@@ -470,6 +654,7 @@ class DeviceBackend:
         self._extrapolate()
         self._boundaries()
         self._fluxes(0)
+        self._protect_isolated_degenerate()
         timestep = self._choose_timestep(self._min_dt(), yieldstep, finaltime)
         self._update(timestep, 0)
         self.domain.timestep = timestep
@@ -481,6 +666,7 @@ class DeviceBackend:
         self._extrapolate()
         self._boundaries()
         self._fluxes(0)
+        self._protect_isolated_degenerate()
         timestep = self._choose_timestep(self._min_dt(), yieldstep, finaltime)
         self._update(timestep, 0, backup_depth=1)
         # Second substep: time-varying boundaries see t + dt, as in ANUGA.

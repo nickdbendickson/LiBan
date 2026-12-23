@@ -20,7 +20,9 @@ costs more than the step itself on a big mesh. This module avoids it:
   back into the operator's arrays at every sync (yield steps). It reads
   ``arrival_depth``, ``vmin_depth`` and optionally ``wet_depth`` (0.001 m).
 * Any other operator, or a footprint covering much of the mesh, falls back to
-  the full copy (all centroids off and back), exactly as before.
+  the full copy (all centroids and boundary values off and back). So does a
+  ``Rate_operator`` subclass with its own ``__call__``, such as ``anuga.rain``'s
+  raster and ARR operators.
 
 Operators run in registration order whatever the path, so results do not
 depend on how a script orders them.
@@ -62,6 +64,13 @@ def _tracers_on(op):
         return True
 
 
+def _same_indices(indices, kept):
+    """An operator's index set against the copy kept of it (None: every cell)."""
+    if indices is None or kept is None:
+        return indices is None and kept is None
+    return np.array_equal(np.asarray(indices).ravel(), np.asarray(kept).ravel())
+
+
 def classify(op, n):
     """(kind, footprint indices or None) for one operator."""
     if getattr(op, "liban_kind", None) == "envelope":
@@ -74,6 +83,11 @@ def classify(op, n):
         return FOOTPRINT, np.zeros(0, dtype=int)
     if isinstance(op, _rate_cls()):
         if _tracers_on(op):
+            return HOST, None
+        if type(op).__call__ is not _rate_cls().__call__:
+            # A subclass that does something of its own each step (anuga.rain's
+            # raster and ARR operators pick the time slice of the rain there):
+            # only calling it gives its rate and its cells.
             return HOST, None
         if (not op.rate_spatial and not op.rate_xarray
                 and op.rate_type in ("scalar", "t", "quantity", "centroid_array")):
@@ -107,15 +121,29 @@ class OperatorRunner:
     def __init__(self, backend):
         self.b = backend
         self._key = None
+        self._regions = []       # (rate operator, copy of its indices) on the footprint path
         self._rate = {}
         self._env = {}           # id(op) -> (op, device buffers), device envelopes
 
     # ------------------------------------------------------------- planning
+    @staticmethod
+    def _op_key(op):
+        # A Rate_operator's path depends on its rate type, which set_rate()
+        # may change mid-run (scalar -> spatial function, say).
+        return (id(op), getattr(op, "rate_type", None), bool(getattr(op, "rate_spatial", False)),
+                bool(getattr(op, "rate_xarray", False)))
+
+    def _regions_moved(self):
+        """True if a rate operator run on its footprint has other cells than
+        planned (``op.indices`` replaced or edited, as legacy would follow):
+        its water would go to host cells that are not copied to the device."""
+        return any(not _same_indices(op.indices, idx) for op, idx in self._regions)
+
     def _plan(self):
         d = self.b.domain
         ops = list(d.fractional_step_operators)
-        key = tuple(id(o) for o in ops)
-        if key == self._key:
+        key = tuple(self._op_key(o) for o in ops)
+        if key == self._key and not self._regions_moved():
             return
         # The operator set changed: device envelopes hand their maxima back to
         # the host first (an operator may now run there instead).
@@ -124,11 +152,23 @@ class OperatorRunner:
         self._key = key
         n = self.b.n
         plan, fps = [], []
+        self._regions = []
         for op in ops:
             kind, fp = classify(op, n)
             plan.append((op, kind))
             if kind == FOOTPRINT:
                 fps.append(fp)
+                if isinstance(op, _rate_cls()):
+                    self._regions.append((op, None if op.indices is None else np.array(op.indices)))
+        # Device rate state only for operators still run on the device (an
+        # operator that left the set must not leave its state behind for the
+        # next object to be given its id).
+        kept = {}
+        for op, kind in plan:
+            st = self._rate.get(id(op))
+            if kind == DEVICE_RATE and st is not None and st["op"] is op:
+                kept[id(op)] = st
+        self._rate = kept
         self.full = any(k == HOST for _, k in plan)
         self.fp = np.unique(np.concatenate(fps)).astype(np.int32) if fps else np.zeros(0, np.int32)
         if self.fp.size > FOOTPRINT_MAX_SHARE * n:
@@ -160,6 +200,9 @@ class OperatorRunner:
             b.sync_from_device()
             for op, _ in self.plan:
                 op()
+            # They may have written boundary values too, and the sync above made
+            # the domain's the current ones: the next step takes them over.
+            b.host_boundary_new = True
             return
         on_host = False
         for op, kind in self.plan:
@@ -227,12 +270,45 @@ class OperatorRunner:
             b._run("liban_scatter", m, np.int32(m), self.fp_idx, buf, dst)
 
     # ---------------------------------------------------------- device rate
+    @staticmethod
+    def _rate_array(op):
+        """The host rate array of a quantity/centroid-array rate, as float64."""
+        src = op.rate.centroid_values if op.rate_type == "quantity" else op.rate
+        return np.asarray(src, dtype=np.float64).ravel()
+
+    @staticmethod
+    def _rate_state_current(st, op):
+        """False once the operator no longer matches the state built for it."""
+        if st["op"] is not op or st["rate_type"] != op.rate_type:
+            return False
+        # By content: the script may edit the index array in place.
+        return _same_indices(op.indices, None if st["all_cells"] else st["idx_host"])
+
     def _rate_state(self, op):
+        """Device state of one Rate_operator: indices, areas and, for a
+        quantity or centroid-array rate, the device copy of the rate.
+
+        ANUGA's legacy path reads the operator live every call, so the state
+        follows the host: ``set_rate()`` (a new rate type or array), a new
+        index set or a different operator behind the same ``id`` rebuild it,
+        and an in-place change to the rate array (``set_values`` on the rate
+        Quantity between yields, the usual gridded-rain pattern) is pushed to
+        the device before the kernel runs.
+        """
         st = self._rate.get(id(op))
-        if st is not None:
-            return st
+        if st is not None and not self._rate_state_current(st, op):
+            st = None
+        if st is None:
+            st = self._new_rate_state(op)
+            self._rate[id(op)] = st
+        if st["array"]:
+            self._refresh_rate_array(st, op)
+        return st
+
+    def _new_rate_state(self, op):
         b, d = self.b, self.b.domain
-        idx = np.arange(b.n) if op.indices is None else np.asarray(op.indices)
+        idx_src = op.indices
+        idx = np.arange(b.n) if idx_src is None else np.asarray(idx_src).ravel()
         idx = idx.astype(np.int32)
         areas = np.asarray(d.areas, dtype=np.float64)[idx]
         fid = getattr(op, "full_indices", None)
@@ -242,21 +318,39 @@ class OperatorRunner:
             mask = np.zeros(len(idx), dtype=bool)
             mask[np.asarray(fid)] = True
             mass_areas[~mask] = 0.0
-        st = {"m": np.int32(idx.size), "idx": b._buf(idx, False),
+        st = {"op": op, "rate_type": op.rate_type, "all_cells": idx_src is None, "idx_host": idx,
+              "mass_areas": mass_areas,
+              "m": np.int32(idx.size), "idx": b._buf(idx, False),
               "areas": b._buf(b._real(mass_areas), False), "area_sum": float(mass_areas.sum()),
               "influx": b._zeros(idx.size), "influx_host": np.empty(idx.size, dtype=b.real),
-              "rate": None}
-        if op.rate_type in ("quantity", "centroid_array"):
-            full = np.asarray(op.rate.centroid_values if op.rate_type == "quantity" else op.rate,
-                              dtype=np.float64).ravel()
-            sel = full[idx]
-            st["rate"] = b._buf(b._real(full), False)
-            st["rmin"], st["rmax"] = float(sel.min()), float(sel.max())
-            st["rate_area_sum"] = float(np.sum(sel * mass_areas))
+              "array": op.rate_type in ("quantity", "centroid_array"),
+              "rate": None, "rate_obj": None, "rate_host": None}
+        if st["array"]:
+            full = self._rate_array(op)
+            st["rate"] = b._buf(b._real(full))
+            self._set_rate_array(st, op, full)
         else:
             st["rate"] = b._zeros(1)
-        self._rate[id(op)] = st
         return st
+
+    def _set_rate_array(self, st, op, full):
+        sel = full[st["idx_host"]]
+        st["rate_obj"] = op.rate
+        st["rate_host"] = full.copy()
+        st["rmin"], st["rmax"] = float(sel.min()), float(sel.max())
+        st["rate_area_sum"] = float(np.sum(sel * st["mass_areas"]))
+
+    def _refresh_rate_array(self, st, op):
+        """Push the host rate array to the device if it changed since the last call."""
+        full = self._rate_array(op)
+        if op.rate is st["rate_obj"] and np.array_equal(full, st["rate_host"]):
+            return
+        b = self.b
+        if full.size != st["rate_host"].size:
+            st["rate"] = b._buf(b._real(full))
+        else:
+            b._write(st["rate"], b._real(full))
+        self._set_rate_array(st, op, full)
 
     def _device_rate(self, op):
         b, d = self.b, self.b.domain
